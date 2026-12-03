@@ -1,4 +1,4 @@
-"""把 AI 讀出來的結果套用到看板：目前是 AI 讀單建單（F1、F2、F8），之後的派車、異動也放這裡。
+"""把 AI 讀出來的結果套用到看板：AI 讀單建單（F1、F2、F8）、回覆原訊息的【異動】【取消】（F7）。
 
 import 時把處理程式註冊到 `ai_jobs.HANDLERS`；處理程式的約定見 `ai_jobs` 模組說明
 （同一個寫入交易裡先 `finish_in` 再套用結果，要發的 LINE 訊息用回傳值交給 runner）。
@@ -11,12 +11,21 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from . import ai_jobs, bot_ai, clock, db, service, settings
+from . import ai_jobs, bot_ai, clock, db, line_format, service, settings
 from .line_send import Outgoing
 
 BOT_ACTOR = "LINE 機器人"
 AUTO_RELEASE_ACTOR = "自動放行"
 FLEET_ROLES = ("大車", "小車")
+
+# 【異動】只覆蓋 AI 這次「有讀到值」的欄位（同舊機器人 applyChange_ 的 toRow_）；沒讀到的、來源欄位、急單都不動。
+# missing_fields 例外：一律照新的結果更新。值是 audit 時間軸上顯示的中文名稱。
+_CHANGE_FIELDS = {
+    "customer": "客戶", "origin": "取貨地點", "destination": "交貨地點", "ship_date": "取貨日期",
+    "pickup_time": "取貨時間", "delivery_date": "交貨日期", "delivery_time": "交貨時間",
+    "quantity_text": "貨量", "stated_pieces": "件數", "stated_weight": "重量", "note": "注意事項",
+}
+_MISSING_LABEL = "缺資料"
 
 _PIECES_RE = re.compile(r"(\d[\d,]*)\s*(件|板|箱)")
 _WEIGHT_RE = re.compile(r"(\d[\d,.]*)\s*(kg|KG|公斤)")
@@ -46,7 +55,7 @@ def fix_asus_date(conn: sqlite3.Connection, x: dict[str, Any], job: dict[str, An
     """華碩文字模式：彙總上的日期是結單日時（設定「華碩日期順延」＝是），取貨日改成下一個工作日。
 
     同舊機器人 fixAsusDate_（程式碼.js:381-383），直接改 AI 那一筆的 pickup_date（仍是 YYYY/MM/DD）。
-    Task 10 的【異動】套用 AI 結果前也要呼叫。
+    【異動】（`handle_change_job`）套用 AI 結果前也會呼叫，跟建單一樣。
     """
     if job["group_role"] != "華碩" or settings.get("華碩日期順延", conn) != "是":
         return
@@ -120,6 +129,112 @@ def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
     return outgoing
 
 
+# ---------------------------------------------------------------- 【異動】【取消】（F7）
+def orders_by_source(conn: sqlite3.Connection, message_id: str) -> list[dict[str, Any]]:
+    """某則 LINE 訊息建出來、還沒取消的單，依 id 排序；`message_id` 空字串（手動建的單沒有來源訊息）一律回空。"""
+    if not message_id:
+        return []
+    return db.rows(
+        conn, "SELECT * FROM orders WHERE source_message_id = ? AND status != 'cancelled' ORDER BY id", (message_id,)
+    )
+
+
+def open_trip_drivers(conn: sqlite3.Connection, order_id: int) -> list[str]:
+    """這張單還沒跑完（不是 completed）的車次上有填的司機，依車次順序，同一位只算一次。"""
+    names: list[str] = []
+    seen: set[str] = set()
+    for trip in db.rows(
+        conn, "SELECT driver FROM trips WHERE order_id = ? AND status != 'completed' AND driver != '' ORDER BY seq, id",
+        (order_id,),
+    ):
+        if (key := service._driver_key(trip["driver"])) not in seen:
+            seen.add(key)
+            names.append(trip["driver"])
+    return names
+
+
+def cancel_orders(conn: sqlite3.Connection, orders: list[dict[str, Any]]) -> tuple[list[str], list[str], list[Outgoing]]:
+    """【取消】：把這幾張單改成 cancelled（版本 +1、寫 audit），有司機的通知提醒對象。
+
+    在呼叫端的交易裡做，不檢查版本、不管有沒有核對或紅燈（LINE 上已經發生的事一律記錄）。已結案的單不動。
+    回傳 (取消的單號, 略過的單號, 要發的通知)。車次沒有「取消」狀態可用，原樣留著，看板與派車配對都看母單的狀態。
+    """
+    cancelled: list[str] = []
+    skipped: list[str] = []
+    outgoing: list[Outgoing] = []
+    for order in orders:
+        label = order["order_no"]
+        if order["status"] in service.CLOSED_STATUSES:
+            skipped.append(label)
+            continue
+        db.update(conn, "orders", order["id"], {
+            "status": "cancelled", "version": int(order["version"]) + 1, "updated_at": clock.now_iso()})
+        was = line_format.STATUS_LABELS.get(order["status"], order["status"])
+        db.audit(conn, "line_cancel", BOT_ACTOR, f"LINE 取消：有人回覆原訊息寫【取消】（取消前：{was} v{order['version']}）",
+                 order_id=order["id"])
+        cancelled.append(label)
+        if names := open_trip_drivers(conn, order["id"]):
+            outgoing.append(Outgoing("notify", f"{label} 已取消，原本派給 {'、'.join(names)}，記得通知司機"))
+    return cancelled, skipped, outgoing
+
+
+def _job_order_ids(job: dict[str, Any]) -> list[int]:
+    return [int(part) for part in str(job["order_ids"] or "").split(",") if part.strip().isdigit()]
+
+
+def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
+    """【異動】：AI 讀「原文＋異動內容」，第 i 筆結果對到第 i 張原單，只覆蓋有值的欄位，版本號 +1。
+
+    結果比原單少，多出來的原單不動；結果比原單多，多的忽略。用 `update_order_in` 直接寫（不比對版本）：
+    同事若正在看板上改同一張單，他用舊版本存檔時會吃到版本衝突（看板既有的處理），機器人這邊不會被擋。
+    """
+    ids = _job_order_ids(job)
+    results = bot_ai.read_orders(job["text"], job["group_role"], clock.today()).get("orders") or []
+    outgoing: list[Outgoing] = []
+    with db.transaction() as conn:
+        if not ai_jobs.finish_in(conn, job["id"], "異動中" if results else "異動：AI 沒讀出內容"):
+            return []  # 工作已被別條路徑結案，不重複套用
+        if not results:
+            return []
+        done: list[str] = []
+        skipped: list[str] = []
+        for order_id, x in zip(ids, results):  # zip 取較短的一邊：多的原單不動、多的結果忽略
+            order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+            if order is None:
+                continue
+            if order["status"] == "cancelled":  # 排隊期間被取消了：不再改它
+                skipped.append(f"{order['order_no']}（已取消，沒動）")
+                continue
+            fix_asus_date(conn, x, job)
+            fields = order_fields(x, job)
+            data: dict[str, Any] = {k: fields[k] for k in _CHANGE_FIELDS if fields[k] not in ("", None)}
+            data["missing_fields"] = fields["missing_fields"]
+            service.update_order_in(conn, order_id, data, BOT_ACTOR)
+            _audit_change(conn, order, data)
+            done.append(order["order_no"])
+            if names := open_trip_drivers(conn, order_id):
+                outgoing.append(Outgoing("notify", f"{order['order_no']} 有異動，已派給 {'、'.join(names)}，記得通知司機"))
+        parts = ["已更新 " + "、".join(done)] if done else ["異動：沒有更新任何單"]
+        parts += skipped
+        if len(results) > len(ids):
+            parts.append(f"AI 多讀出 {len(results) - len(ids)} 筆，已忽略")
+        elif len(results) < len(ids):
+            parts.append(f"AI 只讀出 {len(results)} 筆，其餘原單沒動")
+        conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", ("；".join(parts), job["id"]))
+    return outgoing
+
+
+def _audit_change(conn: sqlite3.Connection, before: dict[str, Any], data: dict[str, Any]) -> None:
+    """在時間軸記下這次異動改了哪些欄位（`update_order_in` 自己的紀錄只有「更新為 vN」）。"""
+    after = db.one(conn, "SELECT * FROM orders WHERE id = ?", (before["id"],)) or before
+    labels = {**_CHANGE_FIELDS, "missing_fields": _MISSING_LABEL}
+    changes = [
+        f"{labels[k]}「{before[k] if before[k] is not None else ''}」→「{after[k] if after[k] is not None else ''}」"
+        for k in data if before[k] != after[k]
+    ]
+    db.audit(conn, "line_change", BOT_ACTOR, "LINE 異動：" + ("、".join(changes) or "沒有欄位變動"), order_id=before["id"])
+
+
 def _notices(order_no: str, x: dict[str, Any], fields: dict[str, Any], job: dict[str, Any]) -> list[Outgoing]:
     """急單通知提醒對象；專車群缺資料私訊貼單的人（文字同舊機器人 程式碼.js:377）。"""
     notices = []
@@ -135,3 +250,4 @@ def _notices(order_no: str, x: dict[str, Any], fields: dict[str, Any], job: dict
 
 
 ai_jobs.HANDLERS["order"] = handle_order_job
+ai_jobs.HANDLERS["change"] = handle_change_job

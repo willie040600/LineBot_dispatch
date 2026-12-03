@@ -275,7 +275,7 @@ def api_attachment(attachment_id: int, download: bool = False):
 
 @app.get("/api/health")
 def health():
-    orders = service.list_orders(include_archived=False)
+    orders = service.list_orders(include_archived=False, include_cancelled=False)
     snaps = service.list_snapshots()
     bonsai = ai_draft.bonsai_health()
     pending_line = service.sync_token()["pending_line_events"]

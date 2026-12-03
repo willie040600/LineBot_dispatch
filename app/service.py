@@ -65,7 +65,8 @@ def roster_preview(ship_date: str, fleet: str) -> dict[str, Any]:
     if not tu.parse_iso_date(ship_date) or fleet not in FLEETS:
         raise db.AppError("請選擇有效出車日與大車或小車車隊。")
     with db.reading() as conn:
-        rows = db.rows(conn, """SELECT * FROM orders o WHERE status != 'archived'
+        # 取消的單不進車隊名單（它的車次沒有「取消」狀態，只能靠母單狀態擋掉）
+        rows = db.rows(conn, """SELECT * FROM orders o WHERE status NOT IN ('archived', 'cancelled')
             AND (ship_date = ? OR EXISTS (
                 SELECT 1 FROM trips t WHERE t.order_id = o.id AND t.trip_date = ?))
             ORDER BY order_no, id""", (ship_date, ship_date))
@@ -213,7 +214,9 @@ def list_orders(
     post_1630: bool | None = None,
     has_return: bool | None = None,
     include_archived: bool = False,
+    include_cancelled: bool = True,
 ) -> list[dict[str, Any]]:
+    """`include_cancelled` 預設 True：看板清單怎麼處理取消的單是 Task 16 的事；匯出與健康檢查的計數明確傳 False。"""
     with db.reading() as conn:
         rows = db.rows(conn, "SELECT * FROM orders ORDER BY id DESC")
         orders = [_hydrate_order(conn, r, include_audit=False) for r in rows]
@@ -222,6 +225,8 @@ def list_orders(
     q_low = q.strip().lower()
     for o in orders:
         if not include_archived and o["status"] == "archived":
+            continue
+        if not include_cancelled and o["status"] == "cancelled":
             continue
         if status and o["status"] != status:
             continue
@@ -622,7 +627,6 @@ def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度
     if expected_version is None:
         raise db.AppError("更新訂單必須帶入目前版本號 (version)")
 
-    now_str = clock.now_iso()
     with db.transaction() as conn:
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         if not row:
@@ -630,64 +634,80 @@ def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度
 
         _check_version(conn, row, expected_version, actor)
         _assert_open(row, actor)
-
-        editable = (
-            "customer", "origin", "destination", "ship_date", "return_date",
-            "date_text", "fleet_type", "stated_weight", "stated_pieces",
-            "pallet_text", "note", "internal_note",
-            "pickup_time", "delivery_date", "delivery_time", "quantity_text", "urgent",
-        )
-        updates: dict[str, Any] = {}
-        material_changed = False
-        for field in editable:
-            if field in data:
-                val = data[field]
-                if field in ("stated_weight", "stated_pieces"):
-                    val = tu.to_number(val)
-                elif field in ("ship_date", "return_date", "delivery_date"):
-                    val = _clean_date(val)
-                elif field == "urgent":
-                    val = 1 if val else 0
-                else:
-                    val = str(val or "").strip()
-                if val != row.get(field):
-                    updates[field] = val
-                    if field != "internal_note":
-                        material_changed = True
-
-        if "items" in data and data["items"] is not None:
-            _replace_items(conn, order_id, data["items"])
-            material_changed = True
-
-        new_version = int(row["version"]) + 1
-        note_parts = [f"更新為 v{new_version}"]
-        if material_changed:
-            # 以車次實際狀態判斷要不要通知，不看母單狀態：
-            # 拆車時只要還有一台待派，母單就會停在「待派車」，但另一台司機可能早已出車。
-            live_trip = db.one(
-                conn,
-                "SELECT id FROM trips WHERE order_id = ? "
-                "AND status IN ('dispatched', 'acked', 'in_transit') LIMIT 1",
-                (order_id,),
-            )
-            if reconciled := _reconcile_trips(conn, row, updates, now_str):
-                note_parts.append(f"（同步車次 {'、'.join(f'#{seq}' for seq in reconciled)}）")
-            if live_trip:
-                updates["notify_pending"] = 1
-            if post_1630 := _post_1630_fields(conn, now_str):
-                updates.update(post_1630)
-                note_parts.append("［16:30 後異動］")
-        updates["version"] = new_version
-        updates["updated_at"] = now_str
-
-        db.update(conn, "orders", order_id, updates)
-        _recompute_guardrails(conn, order_id, preserve_resolved=False)
-        _sync_order_status_from_trips(conn, order_id)
-
-        db.audit(conn, "order_updated", actor, " ".join(note_parts), order_id=order_id)
+        update_order_in(conn, order_id, data, actor)
         updated = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         assert updated is not None
         return _hydrate_order(conn, updated, include_audit=True)
+
+
+def update_order_in(conn: sqlite3.Connection, order_id: int, data: dict[str, Any], actor: str) -> None:
+    """在呼叫端的交易裡改一張單：欄位清理、車次同步、護欄重算、狀態同步、audit、版本 +1。
+
+    **不檢查版本、也不檢查是否已結案**：那兩道檢查是擋「人在看板上的操作」，由 `update_order` 在呼叫這裡之前做。
+    LINE 機器人（【異動】）用這裡直接寫：LINE 上已經發生的事一律記錄，一律以交易裡讀到的最新資料為準
+    （`data` 的 `version` 不看）。找不到這張單丟 NotFoundError。
+    """
+    now_str = clock.now_iso()
+    row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+    if not row:
+        raise db.NotFoundError(f"找不到訂單 #{order_id}")
+
+    # missing_fields 只有機器人寫（看板的 PATCH 不收這個欄位）；跟內部備註一樣，單改它不算實質異動、不用通知司機。
+    editable = (
+        "customer", "origin", "destination", "ship_date", "return_date",
+        "date_text", "fleet_type", "stated_weight", "stated_pieces",
+        "pallet_text", "note", "internal_note",
+        "pickup_time", "delivery_date", "delivery_time", "quantity_text", "urgent",
+        "missing_fields",
+    )
+    updates: dict[str, Any] = {}
+    material_changed = False
+    for field in editable:
+        if field in data:
+            val = data[field]
+            if field in ("stated_weight", "stated_pieces"):
+                val = tu.to_number(val)
+            elif field in ("ship_date", "return_date", "delivery_date"):
+                val = _clean_date(val)
+            elif field == "urgent":
+                val = 1 if val else 0
+            else:
+                val = str(val or "").strip()
+            if val != row.get(field):
+                updates[field] = val
+                if field not in ("internal_note", "missing_fields"):
+                    material_changed = True
+
+    if "items" in data and data["items"] is not None:
+        _replace_items(conn, order_id, data["items"])
+        material_changed = True
+
+    new_version = int(row["version"]) + 1
+    note_parts = [f"更新為 v{new_version}"]
+    if material_changed:
+        # 以車次實際狀態判斷要不要通知，不看母單狀態：
+        # 拆車時只要還有一台待派，母單就會停在「待派車」，但另一台司機可能早已出車。
+        live_trip = db.one(
+            conn,
+            "SELECT id FROM trips WHERE order_id = ? "
+            "AND status IN ('dispatched', 'acked', 'in_transit') LIMIT 1",
+            (order_id,),
+        )
+        if reconciled := _reconcile_trips(conn, row, updates, now_str):
+            note_parts.append(f"（同步車次 {'、'.join(f'#{seq}' for seq in reconciled)}）")
+        if live_trip:
+            updates["notify_pending"] = 1
+        if post_1630 := _post_1630_fields(conn, now_str):
+            updates.update(post_1630)
+            note_parts.append("［16:30 後異動］")
+    updates["version"] = new_version
+    updates["updated_at"] = now_str
+
+    db.update(conn, "orders", order_id, updates)
+    _recompute_guardrails(conn, order_id, preserve_resolved=False)
+    _sync_order_status_from_trips(conn, order_id)
+
+    db.audit(conn, "order_updated", actor, " ".join(note_parts), order_id=order_id)
 
 
 def verify_order(
@@ -1328,7 +1348,7 @@ def _write_xlsx_row(ws: Any, row_idx: int, values: list[Any]) -> None:
 
 
 def export_csv_bytes() -> bytes:
-    orders = list_orders(include_archived=False)
+    orders = list_orders(include_archived=False, include_cancelled=False)
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow([
@@ -1363,7 +1383,7 @@ def export_csv_bytes() -> bytes:
 
 
 def export_xlsx_bytes() -> bytes:
-    orders = list_orders(include_archived=False)
+    orders = list_orders(include_archived=False, include_cancelled=False)
     wb = Workbook()
     ws = wb.active
     ws.title = "當日派車總表"

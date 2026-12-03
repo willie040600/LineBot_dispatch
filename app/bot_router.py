@@ -6,7 +6,10 @@
 規則順序照 `程式碼.js:226-257`（spec 5.3 的表格）。`route()` 回 None 代表「機器人不處理」，
 交回看板原本的收件規則（回覆提示、提到單號、進收件匣或只留紀錄）。
 還沒實作的種類先留位置並回 None，維持現在的看板行為：
-  change／cancel（Task 10）、driver_done／driver_ack（Task 11）、asus_excel／forwarded_excel（Task 12）。
+  driver_done／driver_ack（Task 11）、asus_excel／forwarded_excel（Task 12）。
+
+change／cancel（F7，回覆原訊息寫【異動】或【取消】）排在最前面，任何群組、任何角色都先看這條，
+也早於看板原本的「回覆提示」（reply_noted）：LINE 上有人說要取消或異動，就一定要記下來。
 """
 from __future__ import annotations
 
@@ -32,6 +35,8 @@ ORDER_REPLY = "✅ 收到叫車訊息，建單中"
 _DRIVER_LINE_RE = re.compile(r"^\s*@", re.M)  # 只算行首的 @（行中間的「盤貨給 @杰宏」不算司機）
 # 決定的種類 → 要排的 AI 工作種類（ai_jobs.JOB_TYPES）
 _JOB_TYPES = {"order_ai": "order", "dispatch_ai": "dispatch"}
+# 【異動】工作的文字 = 第一張原單的原文 + 這個標題 + 異動訊息（同舊機器人 程式碼.js:455）
+_CHANGE_HEADER = "\n\n【異動內容，以這裡為準】\n"
 
 
 @dataclass
@@ -55,7 +60,9 @@ def route(conn: sqlite3.Connection, n: dict[str, Any], role: str) -> Decision | 
     is_excel = n["msg_type"] == "file" and bool(_EXCEL_RE.search(n["file_name"]))
 
     if _CHANGE_RE.search(text) and n["quoted_message_id"]:
-        return None  # F7 【異動】／【取消】：Task 10 接在這裡（change／cancel）
+        # F7：兩個詞都寫了就當取消（同舊機器人，先看【取消】）。
+        # 原訊息建了哪些單到 execute 才查；查不到就只留紀錄，不建工作、不回覆。
+        return Decision("cancel", "取消：回覆原訊息") if "【取消】" in text else Decision("change", "異動：回覆原訊息")
 
     if role in ("華碩", "專車"):
         if role == "華碩" and is_excel:
@@ -99,6 +106,8 @@ def execute(
 ) -> tuple[str, list[Outgoing]]:
     """在收件的交易裡套用判斷；回傳 (line_events.note, 待發訊息)。不可在這裡連 LINE。"""
     note = decision.note
+    if decision.kind in ("change", "cancel"):
+        return _execute_change(conn, n, decision.kind)
     if decision.kind in _JOB_TYPES:
         role = _group_role(conn, n["group_id"])
         job_id = ai_jobs.enqueue(
@@ -108,7 +117,44 @@ def execute(
         if job_id is None:
             return f"{note}（這則訊息的 AI 工作已經排過）", []
     # asus_summary_skip 只留紀錄；media_inbox 由收件流程照舊存附件、進收件匣。
-    return note, _reply(n, decision)
+    return note, _reply(n, decision.reply)
+
+
+def _execute_change(conn: sqlite3.Connection, n: dict[str, Any], kind: str) -> tuple[str, list[Outgoing]]:
+    """F7：找出被回覆的那則訊息建的單，【取消】直接取消、【異動】排 AI 工作。
+
+    LINE 上已經發生的事一律記錄，所以這裡不看核對、紅燈、版本；那些只擋人在看板上的操作。
+    華碩群不回覆（舊機器人如此）；找不到原單只留紀錄。
+    """
+    from . import bot_apply  # 放在函式裡：service → line_ingest → bot_router，頂端 import bot_apply 會繞成圈
+
+    label = "取消" if kind == "cancel" else "異動"
+    orders = bot_apply.orders_by_source(conn, n["quoted_message_id"])
+    if not orders:
+        return f"{label}：找不到原單", []
+    role = _group_role(conn, n["group_id"])
+    quiet = role == "華碩"
+
+    if kind == "cancel":
+        cancelled, skipped, outgoing = bot_apply.cancel_orders(conn, orders)
+        if cancelled:
+            note = "取消 " + "、".join(cancelled) + (f"；已結案沒動：{'、'.join(skipped)}" if skipped else "")
+        else:
+            note = f"取消：原單都已結案，沒動（{'、'.join(skipped)}）"
+        if cancelled and not quiet:
+            outgoing += _reply(n, "已取消 " + "、".join(cancelled))
+        return note, outgoing
+
+    order_nos = "、".join(o["order_no"] for o in orders)
+    job_id = ai_jobs.enqueue(
+        conn, event_id=n["event_id"], type="change", group_role=role,
+        message_id=n["message_id"], user_id=n["user_id"],
+        text=orders[0]["source_text"] + _CHANGE_HEADER + n["raw_text"],
+        order_ids=",".join(str(o["id"]) for o in orders),
+    )
+    if job_id is None:
+        return f"異動 {order_nos}（這則訊息的 AI 工作已經排過）", []
+    return f"異動 {order_nos}，已排進 AI 讀取", ([] if quiet else _reply(n, f"收到，{order_nos} 更新中"))
 
 
 def _dispatch_reply(text: str) -> str:
@@ -117,11 +163,12 @@ def _dispatch_reply(text: str) -> str:
     return "✅ 收到派車訊息" + (f"（{count} 位司機）" if count else "") + "，配對中"
 
 
-def _reply(n: dict[str, Any], decision: Decision) -> list[Outgoing]:
-    if not decision.reply:
+def _reply(n: dict[str, Any], text: str) -> list[Outgoing]:
+    """用事件的回覆權杖回覆 `text`；text 空字串代表不回覆。"""
+    if not text:
         return []
     event_ms = int(n["timestamp"]) if n["timestamp"] is not None else None
-    return [Outgoing("reply", decision.reply, reply_token=n["reply_token"], event_ms=event_ms)]
+    return [Outgoing("reply", text, reply_token=n["reply_token"], event_ms=event_ms)]
 
 
 def _group_role(conn: sqlite3.Connection, group_id: str) -> str:

@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import ai_draft, ai_jobs, clock, db, drivers, line_ingest, line_relay, line_send, parsers, scheduler, seed, service, settings, unassigned
+from . import ai_draft, ai_jobs, ai_stats, clock, db, drivers, line_ingest, line_relay, line_send, parsers, scheduler, seed, service, settings, unassigned
 from . import bot_apply  # noqa: F401  import 時註冊 AI 讀單工作的處理程式（ai_jobs.HANDLERS['order']）
 from . import dispatch  # noqa: F401  import 時註冊派車配對工作的處理程式（ai_jobs.HANDLERS['dispatch']）
 
@@ -548,6 +548,13 @@ def api_driver_create(payload: DriverCreatePayload):
 @app.patch("/api/drivers/{driver_id}")
 def api_driver_update(driver_id: int, payload: DriverUpdatePayload):
     return drivers.update_driver(driver_id, payload.model_dump(exclude_unset=True))
+
+
+# ---------------------------------------------------------------- AI 正確率（spec 5.8）
+@app.get("/api/stats/ai-accuracy")
+def api_ai_accuracy(days: int = Query(default=7, ge=1, le=365)):
+    """最近幾天：AI 建的單核對時改了哪些欄位、機器人派的司機被看板換掉幾次。"""
+    return ai_stats.accuracy(days)
 
 
 # ---------------------------------------------------------------- Snapshots, Push & Export

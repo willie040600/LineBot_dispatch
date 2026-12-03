@@ -10,7 +10,7 @@ from typing import Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from . import clock, db, guardrails, line_format, line_ingest
+from . import ai_stats, clock, db, guardrails, line_format, line_ingest
 from . import textutil as tu
 
 
@@ -748,6 +748,8 @@ def verify_order(
                 f["resolved"] = True
                 f["resolution_note"] = resolution_note.strip()
 
+        # AI 建的單第一次人工核對：比對 AI 原值記正確率。要用核對前的 row（dispatched_unverified 下面就清掉了）。
+        ai_stats.record_order_review(conn, row, actor)
         new_version = int(row["version"]) + 1
         db.update(conn, "orders", order_id, {
             "version": new_version,
@@ -1148,6 +1150,8 @@ def confirm_cancel_ack(
                 )
         findings = _recompute_guardrails(conn, order_id, preserve_resolved=True)
         can_dispatch = bool(order["verified"] and not guardrails.unresolved_reds(findings) and trip["trip_date"])
+        # 看板上換掉機器人在 LINE 派的司機（`update_trip` 擋下直接換司機，這是唯一換得掉的路）：記進 AI 派車正確率。
+        ai_stats.record_dispatch_correction(conn, trip, new_driver, actor)
         db.update(conn, "trips", trip_id, {
             "previous_driver": old_driver,
             "driver": new_driver if can_dispatch else "",

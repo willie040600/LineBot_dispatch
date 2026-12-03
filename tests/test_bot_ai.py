@@ -260,8 +260,14 @@ def test_time_field_keeps_wording_that_is_in_text():
     # 原文沒寫的字還是 AI 編的
     assert bot_ai.fix_time("盡快", "提貨 12/05 桃園") == ""
     # 像日期的值：各種寫法、日子的字，都不是時間
-    for value in ("12/4", "12／4", "12.4", "12-4", "今天", "明天", "後天", "大後天", "週五", "星期三"):
+    for value in ("12/4", "12／4", "12.4", "今天", "明天", "後天", "大後天", "週五", "星期三"):
         assert bot_ai.fix_time(value, f"提貨 {value} 桃園 10:00") == "", value
+    # 用小數點、減號寫的真時間（10.30前、14-16 這種時段）不是日期，原文有寫就保留
+    for value in ("10.30前", "9.30點", "14-16", "9-12", "14-16點"):
+        assert bot_ai.fix_time(value, f"提貨 {value} 桃園") == value, value
+    ai = {"orders": [order(customer="光華資訊", pickup_time="14-16", pickup_place="新竹市東區光復路 50 號")]}
+    text = "12/4 提貨 14-16\n光華資訊 新竹市東區光復路 50 號 25 才"
+    assert bot_ai.clean_orders(ai, text, "專車")["orders"][0]["pickup_time"] == "14-16"
     # 欄位標籤不是時間：小模型常把「提貨」「交貨」這個標題字抄進時間欄（它們在原文裡，所以不能只靠「原文有寫」）
     for value in ("提貨", "交貨", "取貨時間", "到貨：", "配送時間"):
         assert bot_ai.fix_time(value, f"{value} 12/05 桃園") == "", value

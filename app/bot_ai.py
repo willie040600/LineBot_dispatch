@@ -73,7 +73,8 @@ ALREADY_PICKED = ("貨已在碼頭", "貨已取")
 URGENT_WORDS = re.compile("急|今日臨時趟|今天要")
 PERIOD = "上午|下午|中午|早上|晚上|傍晚"
 # 時間欄不收日期：像「12/4」「12.4」「明天」「週五」這種日期、日子的字，後面又沒有時間部分（HH:MM、時段字、「9點」），就不是時間
-DATE_LIKE = re.compile(r"\d{1,2}\s*[/／.\-]\s*\d{1,2}|今天|今日|明天|明日|後天|(?:週|周|星期|禮拜)[一二三四五六日天]")
+# 減號不算：「14-16」「9-12」是時段，不是日期。小數點後面接「前」「點」這類時間字（「10.30前」）也不是日期，見 looks_like_date
+DATE_LIKE = re.compile(r"\d{1,2}\s*[/／.]\s*\d{1,2}|今天|今日|明天|明日|後天|(?:週|周|星期|禮拜)[一二三四五六日天]")
 TIME_PART = re.compile(r"\d{1,2}\s*[:：點]")
 # 整個值只是欄位標籤（「提貨」「交貨時間」）：小模型把標題字抄進時間欄，它在原文裡，所以也要另外擋
 LABEL_ONLY = re.compile(r"(?:提貨|取貨|交貨|到貨|送貨|送達|配送)(?:日期|時間|時段)?\s*[:：]?")
@@ -275,6 +276,16 @@ def fix_dates_from_text(o, text, today):
             o[key] = f"{day:%Y/%m/%d}"
 
 
+def looks_like_date(value):
+    """值裡有沒有像日期的寫法（12/4、12.4、明天、週五）。用小數點寫的，後面接「前」「點」這類字
+    （「10.30前」，跟 explicit_dates 排除貨量用同一份 QUANTITY_UNIT）是時間或貨量，不算日期。"""
+    for m in DATE_LIKE.finditer(value):
+        if "." in m.group(0) and QUANTITY_UNIT.match(value, m.end()):
+            continue
+        return True
+    return False
+
+
 def fix_time(value, text):
     # 時間要真的出現在原文裡；AI 改了寫法（例如把「12:00前」寫成「12:00 AM」）就回原文抄同一個時刻
     if not value:
@@ -283,7 +294,7 @@ def fix_time(value, text):
     w = re.search(PERIOD, value)
     # 時間欄不收日期：「12/4」「明天」就算原文有這幾個字也不是時間。只擋像日期的值；
     # 「下班前」「盡快」這類不是時刻、但原文有寫的話帶有意思，照舊往下走（原文有就保留）
-    if not (m or w or TIME_PART.search(value)) and (DATE_LIKE.search(value) or LABEL_ONLY.fullmatch(value.strip())):
+    if not (m or w or TIME_PART.search(value)) and (looks_like_date(value) or LABEL_ONLY.fullmatch(value.strip())):
         return ""
     if w and not m:  # 「上午」這類：一律回原文抄整句，例如「盡量上午到貨」
         found = re.search(r"(盡量)?" + w.group(0) + r"(到貨|送達|送到|前)?", text)

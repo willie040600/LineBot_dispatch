@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import ai_draft, clock, db, line_ingest, line_relay, parsers, seed, service
+from . import ai_draft, clock, db, drivers, line_ingest, line_relay, parsers, seed, service, settings
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -197,6 +197,28 @@ class LineGroupPayload(BaseModel):
 
 class MarkConvertedPayload(ActorPayload):
     order_id: int
+
+
+class SettingsUpdatePayload(ActorPayload):
+    values: dict[str, str]
+
+
+class DriverCreatePayload(BaseModel):
+    name: str
+    aliases: str = ""
+    line_user_id: str = ""
+    fleet: str = ""
+    area: str = ""
+    active: bool = True
+
+
+class DriverUpdatePayload(BaseModel):
+    name: str | None = None
+    aliases: str | None = None
+    line_user_id: str | None = None
+    fleet: str | None = None
+    area: str | None = None
+    active: bool | None = None
 
 
 class LineSimulatePayload(ActorPayload):
@@ -440,6 +462,32 @@ def api_line_simulate(payload: LineSimulatePayload):
     if not demo_mode_enabled():
         raise db.ForbiddenError("正式使用時不提供 LINE 示範模擬。", code="DEMO_MODE_DISABLED")
     return line_ingest.simulate_scenario(payload.scenario)
+
+
+# ---------------------------------------------------------------- 設定與司機名單（取代試算表「設定」「司機」分頁）
+@app.get("/api/settings")
+def api_settings():
+    return {"settings": settings.list_all()}
+
+
+@app.put("/api/settings")
+def api_settings_update(payload: SettingsUpdatePayload):
+    return {"settings": settings.set_many(payload.values, payload.actor)}
+
+
+@app.get("/api/drivers")
+def api_drivers():
+    return {"drivers": drivers.list_drivers()}
+
+
+@app.post("/api/drivers", status_code=201)
+def api_driver_create(payload: DriverCreatePayload):
+    return drivers.create_driver(payload.model_dump())
+
+
+@app.patch("/api/drivers/{driver_id}")
+def api_driver_update(driver_id: int, payload: DriverUpdatePayload):
+    return drivers.update_driver(driver_id, payload.model_dump(exclude_unset=True))
 
 
 # ---------------------------------------------------------------- Snapshots, Push & Export

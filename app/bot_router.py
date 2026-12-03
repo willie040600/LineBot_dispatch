@@ -21,6 +21,7 @@ change／cancel（F7，回覆原訊息寫【異動】或【取消】）排在最
 """
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -28,6 +29,8 @@ from typing import Any
 
 from . import ai_jobs, bot_ai, clock, db, drivers, settings
 from .line_send import Outgoing
+
+logger = logging.getLogger(__name__)
 
 KINDS = (
     "order_ai", "dispatch_ai", "change", "cancel", "asus_excel", "forwarded_excel",
@@ -200,6 +203,10 @@ def _execute_excel(
 
     檔案是收件流程在交易外下載好的（`media`）；沒下載到、檔案打不開（含舊的 .xls）、找不到欄位都通知提醒對象，
     事件仍然結案（這則訊息不會重收）。成功不回覆（舊機器人如此）。
+
+    讀檔那一步任何沒料到的錯誤也走通知，不能丟出去：丟出去的話收件流程會把這則事件當成寫入失敗、每次拉取都重試，
+    一個壞檔就卡住整條 LINE 佇列。這道防護只包「讀檔」，那時還沒寫任何資料，所以不會留下做到一半的單；
+    讀完之後的寫入出錯是真的程式或資料庫問題，照樣丟出去讓整個交易復原、稍後重試。
     """
     from . import asus_excel  # 放在函式裡：頂端 import 會繞成圈（asus_excel → service → line_ingest → bot_router）
 
@@ -208,23 +215,28 @@ def _execute_excel(
     if data is None:
         reason = (media or {}).get("error") or "附件未下載，請到群組查看原檔"
         return f"Excel：沒有下載到檔案：{reason}", [Outgoing("notify", f"Excel「{name}」沒有讀到：{reason}")]
-    trips = asus_excel.read_trips(
-        data, asus_excel.settings_cols(conn), clock.today(), settings.get("華碩日期順延", conn) == "是")
+    cols, defer = asus_excel.settings_cols(conn), settings.get("華碩日期順延", conn) == "是"
+    try:
+        trips = asus_excel.read_trips(data, cols, clock.today(), defer)
+    except Exception as exc:  # 只記例外的類別，不記訊息（可能夾帶檔案內容）
+        logger.warning("華碩 Excel 讀取時發生沒料到的錯誤（%s）", exc.__class__.__name__)
+        return f"Excel：讀取時發生錯誤（{exc.__class__.__name__}）", [Outgoing("notify", asus_excel.fail_notice(name))]
     if trips is None:
         note = "Excel：找不到欄位" + ("（.xls 舊格式讀不了，要另存成 .xlsx）" if name.lower().endswith(".xls") else "")
         return note, [Outgoing("notify", asus_excel.fail_notice(name))]
+    cut = f"；只讀了前 {asus_excel.MAX_ROWS} 列，後面的列沒有讀" if trips.truncated else ""
 
     if kind == "asus_excel":
         order_nos = asus_excel.upsert_orders(conn, trips, n["message_id"], name)
-        return ("華碩 Excel：" + "、".join(order_nos) if order_nos else "華碩 Excel：沒有讀到任何趟次"), []
+        return ("華碩 Excel：" + "、".join(order_nos) if order_nos else "華碩 Excel：沒有讀到任何趟次") + cut, []
 
     fleet = _group_role(conn, n["group_id"])
     missed: list[dict[str, Any]] = []
     order_nos = asus_excel.apply_forwarded(conn, trips, fleet, missed)
     missed_text = "、".join(f"{t['customer']}（{t['date']}）" for t in missed)
     if not order_nos:
-        return "華碩 Excel：沒對到單" + (f"：{missed_text}" if missed else ""), []
-    return f"華碩 Excel 轉到{fleet}：" + "、".join(order_nos) + (f"；沒對到：{missed_text}" if missed else ""), []
+        return "華碩 Excel：沒對到單" + (f"：{missed_text}" if missed else "") + cut, []
+    return f"華碩 Excel 轉到{fleet}：" + "、".join(order_nos) + (f"；沒對到：{missed_text}" if missed else "") + cut, []
 
 
 def _driver_name(conn: sqlite3.Connection, user_id: str, member_name: str) -> str:

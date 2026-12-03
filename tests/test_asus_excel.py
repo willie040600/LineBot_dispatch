@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import io
+import logging
+import zipfile
 from datetime import date, datetime
 
 import pytest
@@ -44,6 +46,23 @@ def day_one(**kw) -> bytes:
         ["南港資訊", date(2026, 12, 10), "桃園中壢", 2],
         ["合計", None, None, 6.5],
     ], **kw)
+
+
+def patched_xlsx(number: str) -> bytes:
+    """openpyxl 寫不出超大整數，所以先寫一個 12345，再直接改工作表 XML（手改過的檔案才會有這種儲存格）。"""
+    source = zipfile.ZipFile(io.BytesIO(xlsx([
+        ["北辰電腦", date(2026, 12, 10), "台北內湖", 12345],
+        ["北辰電腦", date(2026, 12, 10), "新北三重", 2],
+    ])))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as target:
+        for item in source.infolist():
+            body = source.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                assert b"<v>12345</v>" in body
+                body = body.replace(b"<v>12345</v>", b"<v>" + number.encode() + b"</v>")
+            target.writestr(item, body)
+    return out.getvalue()
 
 
 def configure(**changes) -> None:
@@ -194,8 +213,42 @@ def test_read_trips_unreadable_files_return_none():
 def test_read_trips_only_scans_the_first_rows(monkeypatch):
     monkeypatch.setattr(asus_excel, "MAX_ROWS", 6)
     rows = [["北辰電腦", date(2026, 12, 10), "台北", 1] for _ in range(20)]
-    [trip] = asus_excel.read_trips(xlsx(rows, title_rows=1), COLS, date(2026, 12, 3), False)
+    trips = asus_excel.read_trips(xlsx(rows, title_rows=1), COLS, date(2026, 12, 3), False)
+    [trip] = trips
     assert trip["count"] == 4  # 第 1 列標題、第 2 列表頭，只掃到第 6 列 → 4 列資料
+    assert trips.truncated is True
+
+
+def test_truncated_flag_only_when_rows_were_really_cut(monkeypatch, caplog):
+    monkeypatch.setattr(asus_excel, "MAX_ROWS", 6)
+    caplog.set_level(logging.WARNING)
+    exact = [["北辰電腦", date(2026, 12, 10), "台北", 1] for _ in range(4)]  # 標題＋表頭＋4 列 = 剛好 6 列
+    trips = asus_excel.read_trips(xlsx(exact), COLS, date(2026, 12, 3), False)
+    assert trips.truncated is False and trips[0]["count"] == 4
+    assert not [r for r in caplog.records if "超過" in r.getMessage()]
+
+    trips = asus_excel.read_trips(xlsx(exact + [["北辰電腦", date(2026, 12, 10), "台北", 1]]), COLS,
+                                  date(2026, 12, 3), False)
+    assert trips.truncated is True and trips[0]["count"] == 4
+    assert [r for r in caplog.records if r.levelno == logging.WARNING and "超過 6 列" in r.getMessage()]
+
+
+def test_huge_numeric_cell_does_not_raise():
+    """整數大到轉不成浮點數（只有手改 XML 才寫得出來）不能讓 read_trips 丟例外：這格材積算 0。"""
+    trips = asus_excel.read_trips(patched_xlsx("9" * 400), COLS, date(2026, 12, 3), False)
+    assert trips == [{"customer": "北辰電腦", "date": "2026-12-10", "places": ["台北內湖", "新北三重"],
+                      "volume": 2.0, "count": 2}]
+
+
+def test_absurdly_long_number_is_just_unreadable():
+    # 超過 Python 的整數位數上限（4300 位）時 openpyxl 自己就讀不下去：照壞檔處理，回 None
+    assert asus_excel.read_trips(patched_xlsx("9" * 5000), COLS, date(2026, 12, 3), False) is None
+
+
+def test_volume_sum_overflow_is_zero_not_inf():
+    data = xlsx([["北辰電腦", date(2026, 12, 10), "台北", 1e308], ["北辰電腦", date(2026, 12, 10), "台北", 1e308]])
+    [trip] = asus_excel.read_trips(data, COLS, date(2026, 12, 3), False)
+    assert trip["volume"] == 0.0 and trip["count"] == 2
 
 
 # ---------------------------------------------------------------- 華碩群貼 Excel → 建單
@@ -253,6 +306,26 @@ def test_reupload_with_changes_updates_the_order(asus_db, monkeypatch):
     assert a["source_message_id"] == "m-e1"  # 原單仍記最早那則訊息
     updated = [x for x in audit(a["id"]) if x["action"] == "order_updated"]
     assert [x["actor"] for x in updated] == ["LINE 機器人"]
+
+
+def test_reupload_does_not_blank_what_staff_filled_in(asus_db, monkeypatch):
+    post_excel(monkeypatch, "e1", day_one())
+    a, _ = orders()
+    assert a["destination"] == "台北內湖、新北三重"
+    # 這次的 Excel 沒讀到地點（設定的地點欄清掉了），材積變了：貨量照更新，地點不能被清成空白
+    configure(華碩地點欄="")
+    changed = xlsx([
+        ["北辰電腦", date(2026, 12, 10), "台北內湖", 1.5],
+        ["北辰電腦", date(2026, 12, 10), "新北三重", 4],
+        ["南港資訊", date(2026, 12, 10), "桃園中壢", 2],
+    ])
+    post_excel(monkeypatch, "e2", changed)
+    a2, b2 = orders()
+    assert (a2["destination"], a2["quantity_text"], a2["version"]) == ("台北內湖、新北三重", "5.5才／2張", 2)
+    assert (b2["destination"], b2["version"]) == ("桃園中壢", 1)  # 南港只有地點被略過、貨量沒變 → 完全沒動
+    # 沒有任何非空的新值要寫時，連版本都不動
+    post_excel(monkeypatch, "e3", changed)
+    assert [o["version"] for o in orders()] == [2, 1]
 
 
 def test_cancelled_order_is_not_matched_and_other_days_are_new(asus_db, monkeypatch):
@@ -354,6 +427,66 @@ def test_no_media_fetched_notifies(asus_db):
     assert result["auto"] == 1 and orders() == []
     [msg] = outbox()
     assert msg["kind"] == "notify" and "日報.xlsx" in msg["text"] and "未下載" in msg["text"]
+
+
+def test_huge_numeric_cell_does_not_block_ingest(asus_db, monkeypatch):
+    """回歸：超大整數儲存格曾讓 read_trips 丟 OverflowError，事件被當成寫入失敗、每次拉取都重試，卡住整條佇列。"""
+    result = post_excel(monkeypatch, "e1", patched_xlsx("9" * 400))  # post_excel 會檢查 failed_ids 是空的
+    assert result["processed_ids"] == ["e1"]
+    [order] = orders()
+    assert (order["customer"], order["quantity_text"]) == ("北辰電腦", "2才／2張")
+    assert outbox() == []
+
+
+@pytest.mark.parametrize("group, user", [(ASUS_GROUP, USER), (CAR_GROUP, BOSS)])
+def test_unexpected_error_while_reading_notifies_and_is_not_retried(asus_db, monkeypatch, caplog, group, user):
+    def boom(*args, **kwargs):
+        raise RuntimeError("secret cell text")
+
+    monkeypatch.setattr(asus_excel, "read_trips", boom)
+    caplog.set_level(logging.WARNING)
+    result = post_excel(monkeypatch, "e1", day_one(), group=group, user=user)
+    assert result["processed_ids"] == ["e1"] and result["failed_ids"] == [] and result["auto"] == 1
+    assert orders() == []
+    row = event_row("e1")
+    assert row["status"] == "auto" and "RuntimeError" in row["note"] and "secret" not in row["note"]
+    assert [(o["kind"], o["text"]) for o in outbox()] == [("notify", FAIL_TEXT)]
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "RuntimeError" in logged and "secret" not in logged  # 只記例外類別，不記內容
+    assert not [r for r in caplog.records if r.exc_info]
+    # 同一則事件重送 = 已處理過，不會再讀一次
+    assert ingest(file_event("e1", "日報.xlsx", group=group, user=user))["duplicates"] == 1
+
+
+def test_write_errors_roll_back_the_whole_event(asus_db, monkeypatch):
+    """讀檔的防護只包讀檔；讀完之後寫入出錯照樣丟出去，整個事件的交易復原（不會留下做到一半的單），稍後重試。"""
+    real = asus_excel.upsert_orders
+
+    def write_then_fail(*args, **kwargs):
+        real(*args, **kwargs)
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(asus_excel, "upsert_orders", write_then_fail)
+    serve(monkeypatch, {"m-e1": day_one()})
+    result = ingest(file_event("e1", "日報.xlsx", group=ASUS_GROUP))
+    assert result["failed_ids"] == ["e1"] and result["processed_ids"] == []
+    assert orders() == [] and outbox() == []
+    with db.reading() as conn:
+        assert db.one(conn, "SELECT 1 AS hit FROM line_events WHERE event_id = 'e1'") is None
+
+
+def test_truncated_sheet_is_mentioned_in_the_event_note(asus_db, monkeypatch, caplog):
+    monkeypatch.setattr(asus_excel, "MAX_ROWS", 6)
+    caplog.set_level(logging.WARNING)
+    rows = [["北辰電腦", date(2026, 12, 10), "台北內湖", 1] for _ in range(20)]
+    post_excel(monkeypatch, "e1", xlsx(rows))
+    [order] = orders()
+    assert order["quantity_text"] == "4才／4張"
+    assert event_row("e1")["note"] == f"華碩 Excel：{order['order_no']}；只讀了前 6 列，後面的列沒有讀"
+    assert [r for r in caplog.records if "超過 6 列" in r.getMessage()]
+    # 轉貼也一樣
+    post_excel(monkeypatch, "e2", xlsx(rows), group=CAR_GROUP, user=BOSS)
+    assert event_row("e2")["note"] == f"華碩 Excel 轉到小車：{order['order_no']}；只讀了前 6 列，後面的列沒有讀"
 
 
 def test_header_only_sheet_creates_nothing_quietly(asus_db, monkeypatch):

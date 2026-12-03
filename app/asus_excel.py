@@ -45,16 +45,27 @@ def fail_notice(file_name: str) -> str:
     return text
 
 
+class Trips(list):
+    """`read_trips` 的結果（就是一般的 list）；工作表超過 MAX_ROWS 列、後面的列沒讀時 `truncated` 是 True。"""
+
+    truncated = False
+
+
 # ---------------------------------------------------------------- 讀 Excel
-def _load_rows(data: bytes) -> list[tuple[Any, ...]] | None:
-    """第一個工作表的前 MAX_ROWS 列（每列最多 MAX_COLS 格）；打不開回 None。"""
+def _load_rows(data: bytes) -> tuple[list[tuple[Any, ...]], bool] | None:
+    """第一個工作表的前 MAX_ROWS 列（每列最多 MAX_COLS 格）和「後面還有列沒讀」；打不開回 None。"""
     try:
         workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception as exc:  # 壞檔、.xls、不是 Excel：openpyxl 會丟各種例外，一律當成讀不到
         logger.warning("華碩 Excel 打不開（%s）", exc.__class__.__name__)
         return None
     try:
-        return list(workbook.worksheets[0].iter_rows(max_row=MAX_ROWS, max_col=MAX_COLS, values_only=True))
+        # 多讀一列才知道有沒有被截掉；剛好 MAX_ROWS 列的工作表不算超過
+        rows = list(workbook.worksheets[0].iter_rows(max_row=MAX_ROWS + 1, max_col=MAX_COLS, values_only=True))
+        if len(rows) > MAX_ROWS:
+            logger.warning("華碩 Excel 超過 %d 列，只讀前 %d 列，後面的列沒有讀", MAX_ROWS, MAX_ROWS)
+            return rows[:MAX_ROWS], True
+        return rows, False
     except Exception as exc:  # 檔頭正常但內容壞掉，要等到讀列才發現
         logger.warning("華碩 Excel 讀取失敗（%s）", exc.__class__.__name__)
         return None
@@ -90,30 +101,31 @@ def _volume(value: Any) -> float:
     """材積儲存格 → 數字；文字（例如「2.25才」）只留數字和小數點，讀不出來算 0（同舊機器人）。"""
     if isinstance(value, bool):
         return 0.0
-    if isinstance(value, (int, float)):
-        number = float(value)
-    else:
-        try:
+    try:
+        if isinstance(value, (int, float)):
+            number = float(value)
+        else:
             number = float(_NOT_NUMBER_RE.sub("", _text(value)) or 0)
-        except ValueError:  # 例如「1.2.3」
-            return 0.0
+    except (ValueError, OverflowError):  # 例如「1.2.3」，或整數大到轉不成浮點數（手改過的 XML 才寫得出來）
+        return 0.0
     return number if math.isfinite(number) else 0.0
 
 
-def read_trips(data: bytes, cols: dict[str, str], today: date, defer: bool) -> list[dict[str, Any]] | None:
+def read_trips(data: bytes, cols: dict[str, str], today: date, defer: bool) -> Trips | None:
     """找到表頭那一列，同一家經銷商同一天合成一趟：材積加總、張數 = 列數（同 asusTrips_）。
 
     `cols` 的 key 是 customer／date／place／volume，值是 Excel 表頭裡的欄位名稱（沒填就是沒有這一欄）。
     沒有日期欄、或日期儲存格看不懂時，出車日用 today；`defer` 是真就順延到下一個工作日。
     回傳每趟 `{customer, date: 'YYYY-MM-DD', places, volume, count}`（照第一次出現的順序）。
-    客戶欄沒填、找不到表頭那一列、或檔案打不開都回 None。
+    客戶欄沒填、找不到表頭那一列、或檔案打不開都回 None。超過 MAX_ROWS 列只讀前面的，結果的 `truncated` 是 True。
     """
     name = {key: _text(cols.get(key)) for key in COL_SETTINGS}
     if not name["customer"]:
         return None
-    rows = _load_rows(data)
-    if rows is None:
+    loaded = _load_rows(data)
+    if loaded is None:
         return None
+    rows, truncated = loaded
     header_at = next((i for i, row in enumerate(rows) if any(_text(c) == name["customer"] for c in row)), None)
     if header_at is None:
         return None
@@ -135,8 +147,11 @@ def read_trips(data: bytes, cols: dict[str, str], today: date, defer: bool) -> l
         if (place := _text(_cell(row, index["place"]))) and place not in trip["places"]:
             trip["places"].append(place)
     for trip in trips.values():
-        trip["volume"] = round(trip["volume"], 2)
-    return list(trips.values())
+        total = round(trip["volume"], 2)
+        trip["volume"] = total if math.isfinite(total) else 0.0  # 很大的數字加起來也可能溢位成 inf
+    result = Trips(trips.values())
+    result.truncated = truncated
+    return result
 
 
 # ---------------------------------------------------------------- 寫進看板
@@ -154,7 +169,8 @@ def upsert_orders(conn: sqlite3.Connection, trips: list[dict[str, Any]], message
     """每一趟建一張單；同一家、同一天已經有華碩單（沒取消）就更新，不重複建單（同 upsertAsusOrder_）。
 
     在呼叫端的交易裡做。回傳單號，更新的後面加「（更新）」。更新走 `update_order_in`，內容一樣就不動
-    （不白白加版本號，免得正在看板上改這張單的同事存檔時吃到版本衝突）。
+    （不白白加版本號，免得正在看板上改這張單的同事存檔時吃到版本衝突）；新的值是空的（例如這次的 Excel 沒讀到地點）
+    不拿去蓋掉單上已有的內容，免得清掉內勤補的字。
     """
     verify = bot_apply.verify_options(conn)
     labels: list[str] = []
@@ -167,8 +183,9 @@ def upsert_orders(conn: sqlite3.Connection, trips: list[dict[str, Any]], message
             (trip["customer"], trip["date"]),
         )
         if old:
-            if any(str(old[key] or "") != value for key, value in fields.items()):
-                service.update_order_in(conn, old["id"], fields, bot_apply.BOT_ACTOR)
+            changes = {key: value for key, value in fields.items() if value and str(old[key] or "") != value}
+            if changes:
+                service.update_order_in(conn, old["id"], changes, bot_apply.BOT_ACTOR)
             labels.append(f"{old['order_no']}（更新）")
             continue
         order_id = service.create_order_in(conn, {

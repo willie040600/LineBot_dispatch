@@ -677,6 +677,154 @@ def test_change_updates_missing_fields_from_new_result(bot_db, monkeypatch):
     assert after["destination"] == "測試乙倉" and after["missing_fields"] == "取貨日期"
 
 
+# ---------------------------------------------------------------- 相對日期位移（Fix G）、沒有欄位變動不升版（Fix H）
+LIVE_ORIGINAL = ("明天 12/4 客戶：銀河電子 取貨：桃園市龜山區文化一路 100 號 9:00 "
+                 "交貨：新竹科學園區力行路 8 號 下班前 貨量：8 件")
+
+
+def live_order(**changes) -> dict:
+    """試跑時的那張單：取貨 12/4、沒有交貨日期。"""
+    [order] = make_orders(
+        1, customer="銀河電子", origin="桃園市龜山區文化一路 100 號", destination="新竹科學園區力行路 8 號",
+        ship_date="2026-12-04", pickup_time="9:00", delivery_time="下班前", quantity_text="8 件", stated_pieces=8,
+        stated_weight=None, source_text=LIVE_ORIGINAL, **changes)
+    return order
+
+
+def live_read(**changes) -> dict:
+    """AI 讀「原文＋異動」的結果：原訊息寫什麼就讀什麼，不會算日期（取貨日期照舊 12/4）。"""
+    read = {
+        "customer": "銀河電子", "pickup_date": "2026/12/04", "pickup_time": "9:00",
+        "pickup_place": "桃園市龜山區文化一路 100 號", "delivery_place": "新竹科學園區力行路 8 號",
+        "delivery_time": "下班前", "quantity": "8 件",
+    }
+    return ai_result(ai_order(**{**read, **changes}))
+
+
+def test_relative_shift_moves_pickup_date_from_the_orders_current_date(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [live_read()])  # AI 讀完日期沒動（試跑時的實況）
+    order = live_order()
+
+    reply("e-change", "【異動】提貨延後一天")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-05" and after["version"] == order["version"] + 1
+    assert after["delivery_date"] in (None, "")  # 單上沒有交貨日期：不憑空加
+    [log] = [a for a in audits(order["id"]) if a["action"] == "line_change"]
+    assert "取貨日期「2026-12-04」→「2026-12-05」" in log["detail"]
+
+
+def test_relative_shift_ignores_what_the_ai_wrote_for_the_date(bot_db, monkeypatch):
+    # AI 自己算錯（寫成 12/9）也不採用：位移要以單上目前的日期為底
+    fake_ai(monkeypatch, [ai_result(ai_order(
+        customer="銀河電子", pickup_date="2026/12/09", pickup_place="桃園市龜山區文化一路 100 號"))])
+    order = live_order()
+
+    reply("e-change", "【異動】取貨往後 2 天")
+    run_jobs()
+    assert get_order(order["id"])["ship_date"] == "2026-12-06"
+
+
+def test_relative_shift_delivery_only_and_backwards(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [live_read(delivery_date="2026/12/08")])
+    order = live_order(delivery_date="2026-12-08")
+
+    reply("e-change", "【異動】交貨提前 2 天")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["delivery_date"] == "2026-12-06" and after["ship_date"] == "2026-12-04"  # 只動交貨
+
+
+def test_relative_shift_without_keyword_moves_both_dates_when_both_are_set(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [live_read(delivery_date="2026/12/08")])
+    order = live_order(delivery_date="2026-12-08")
+
+    reply("e-change", "【異動】延後一天")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-05" and after["delivery_date"] == "2026-12-09"
+
+
+def test_relative_shift_without_keyword_moves_only_pickup_when_delivery_is_not_set(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [live_read()])
+    order = live_order()
+
+    reply("e-change", "【異動】延後一天")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-05" and after["delivery_date"] in (None, "")
+
+
+def test_relative_shift_is_plain_calendar_days_not_workdays(bot_db, monkeypatch):
+    # 12/4 是週五：延後一天是週六 12/5，不是下個工作日
+    fake_ai(monkeypatch, [live_read()])
+    order = live_order()
+    reply("e-change", "【異動】提貨順延一日")
+    run_jobs()
+    assert get_order(order["id"])["ship_date"] == "2026-12-05"
+
+
+def test_relative_shift_is_ignored_when_the_change_has_an_explicit_date(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(
+        customer="銀河電子", pickup_date="2026/12/08", pickup_place="桃園市龜山區文化一路 100 號"))])
+    order = live_order()
+
+    with clock.at("2026-12-03T10:00:00"):  # 「12/8」的年份從今天算，固定住才不會跨年變成別的日期
+        reply("e-change", "【異動】提貨改 12/8（先前說延後一天，作廢）")
+        run_jobs()
+    assert get_order(order["id"])["ship_date"] == "2026-12-08"
+
+
+def test_relative_shift_applies_to_a_change_that_waited_for_the_order_job(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [
+        ai_result(ai_order(customer="銀河電子", pickup_date="2026/12/04", pickup_place="桃園市龜山區文化一路 100 號",
+                           delivery_place="新竹科學園區力行路 8 號")),
+        ai_result(ai_order(customer="銀河電子", pickup_date="2026/12/04", pickup_place="桃園市龜山區文化一路 100 號")),
+    ])
+    with clock.at("2026-12-03T10:00:00"):  # 原文的「12/4」年份從今天算，固定住
+        ingest(text_event("e-orig", LIVE_ORIGINAL, msg_id="m-orig"))
+        reply("e-change", "【異動】提貨延後一天")  # 原訊息還在排隊，單還沒建
+        run_jobs()
+    [order] = all_orders()
+    assert order["ship_date"] == "2026-12-05"
+
+
+def test_change_without_any_field_difference_does_not_bump_the_version(bot_db, monkeypatch):
+    # 試跑：AI 讀出來和單上完全一樣，卻寫了「更新為 v2」。沒有欄位變動就不升版、不動單，只留「沒有欄位變動」的紀錄
+    fake_ai(monkeypatch, [live_read()])
+    order = live_order()
+    dispatch_to(order["id"], "測試阿明")  # 派出去的單：沒變動也不能叫人「記得通知司機」
+    before = get_order(order["id"])
+
+    reply("e-change", "【異動】客戶沒有新的要求")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["version"] == before["version"] and after["updated_at"] == before["updated_at"]
+    assert after["status"] == before["status"] and after["notify_pending"] == before["notify_pending"]
+    logs = audits(order["id"])
+    assert [a["detail"] for a in logs if a["action"] == "line_change"] == ["LINE 異動：沒有欄位變動"]
+    assert not [a for a in logs if a["action"] == "order_updated" and "v2" in a["detail"]]
+    assert [m["kind"] for m in outbox() if m["kind"] == "push"] == []  # 沒有「有異動，記得通知司機」
+    [job] = jobs()
+    assert job["status"] == "done" and "沒有欄位變動" in job["result_note"] and order["order_no"] in job["result_note"]
+    assert "已更新" not in job["result_note"]
+
+
+def test_change_with_a_real_difference_still_bumps_the_version(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [live_read(delivery_time="15:00前")])
+    order = live_order()
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+    after = get_order(order["id"])
+    assert after["version"] == order["version"] + 1 and after["delivery_time"] == "15:00前"
+    assert "已更新" in jobs()[0]["result_note"]
+
+
 CHECK_CHANGE = "【異動】交貨地點改了，之後再通知"  # AI 讀出的新地點不在原文裡 → clean_orders 標「交貨地點請核對」
 CHECK_PLACE = "屏東縣潮州鎮虛構街 7 號"
 

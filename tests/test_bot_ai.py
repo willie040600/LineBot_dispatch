@@ -236,6 +236,38 @@ def test_change_job_date_fallback_comes_from_the_change_part():
     assert o["pickup_date"] == "2026/12/10"
 
 
+# ---------- 【異動】的相對日期位移（AI 不會算日期，改用規則） ----------
+
+def test_relative_date_shift_is_read_from_the_change_part():
+    shift = bot_ai.relative_date_shift
+    original = "明天 12/4 客戶：銀河電子 取貨：桃園市龜山區文化一路 100 號 9:00"
+
+    def change(text):
+        return change_text(original, text)
+
+    # 關鍵字決定位移哪個日期；延後、往後、順延、延到後 = 加；提前、提早、往前 = 減
+    assert shift(change("【異動】提貨延後一天"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】取貨日期往後 2 天"), TODAY) == [("pickup", 2)]
+    assert shift(change("【異動】出車順延兩天"), TODAY) == [("pickup", 2)]
+    assert shift(change("【異動】裝貨提前三日"), TODAY) == [("pickup", -3)]
+    assert shift(change("【異動】交貨提早 1 天"), TODAY) == [("delivery", -1)]
+    assert shift(change("【異動】送貨往前一天"), TODAY) == [("delivery", -1)]
+    assert shift(change("【異動】到貨延後 2 天"), TODAY) == [("delivery", 2)]
+    assert shift(change("【異動】配送延到後五天"), TODAY) == [("delivery", 5)]
+    # 沒有關鍵字：兩個日期都要動（交給呼叫端看單上有哪些日期）
+    assert shift(change("【異動】延後一天"), TODAY) == [("", 1)]
+    # 一句話兩個位移
+    assert shift(change("【異動】提貨延後一天，交貨延後兩天"), TODAY) == [("pickup", 1), ("delivery", 2)]
+    # 沒有位移的字、或位移的不是「天」：不動
+    assert shift(change("【異動】交貨時間改 15:00前"), TODAY) == []
+    assert shift(change("【異動】提貨延後 30 分鐘"), TODAY) == []
+    # 異動內容寫了明確的月/日：以那個日期為準，不再套相對位移
+    assert shift(change("【異動】提貨改 12/8，延後一天"), TODAY) == []
+    # 只看異動內容：原文裡的「延後一天」不算；不是異動工作（沒有標題）也不算
+    assert shift(change_text("備註：取貨延後一天", "【異動】交貨時間改 15:00前"), TODAY) == []
+    assert shift("【異動】提貨延後一天", TODAY) == []
+
+
 # ---------- 時間欄只收時間 ----------
 
 def test_time_field_rejects_dates():

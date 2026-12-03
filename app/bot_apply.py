@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from . import ai_jobs, ai_stats, bot_ai, clock, db, line_format, service, settings
@@ -239,6 +239,7 @@ def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
 def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bool = False) -> list[Outgoing]:
     """AI 讀 `text`、把結果套到 `ids` 這幾張單。`waiting`：這是等原訊息讀完才處理的【異動】，結果也寫回事件的備註。"""
     results = bot_ai.read_orders(text, job["group_role"], clock.today()).get("orders") or []
+    shifts = bot_ai.relative_date_shift(text, clock.today())  # 「提貨延後一天」：AI 不會算日期，用規則算
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
         if not ai_jobs.finish_in(conn, job["id"], "異動中" if results else "異動：AI 沒讀出內容"):
@@ -248,6 +249,7 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
                 _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：AI 沒讀出內容")
             return []
         done: list[str] = []
+        unchanged: list[str] = []
         skipped: list[str] = []
         for order_id, x in zip(ids, results):  # zip 取較短的一邊：多的原單不動、多的結果忽略
             order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
@@ -264,6 +266,13 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
             if "quantity_text" in data:  # 貨量原文換了，件數／重量跟著重算（讀不出來就清空），護欄才不會拿舊數字比
                 data.update({k: fields[k] for k in _QUANTITY_NUMBERS})
             data["missing_fields"] = fields["missing_fields"]
+            data.update(_shift_dates(order, shifts))  # 相對位移以單上目前的日期為底，蓋掉 AI 讀的日期
+            if not service.order_field_changes(order, data):
+                # 異動讀完沒有任何欄位不一樣：不呼叫 update_order_in（它不管有沒有變動都會升版、記「更新為 vN」），
+                # 只留「沒有欄位變動」的紀錄，也不通知司機
+                _audit_change(conn, order, data)
+                unchanged.append(order["order_no"])
+                continue
             service.update_order_in(conn, order_id, data, BOT_ACTOR)
             ai_stats.sync_original_after_change(conn, order, data)  # 異動是客戶改的，不算 AI 讀錯
             _audit_change(conn, order, data)
@@ -274,6 +283,8 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
             if names := open_trip_drivers(conn, order_id):
                 outgoing.append(Outgoing("notify", f"{order['order_no']} 有異動，已派給 {'、'.join(names)}，記得通知司機"))
         parts = ["已更新 " + "、".join(done)] if done else ["異動：沒有更新任何單"]
+        if unchanged:
+            parts.append("、".join(unchanged) + "（沒有欄位變動）")
         parts += skipped
         if len(results) > len(ids):
             parts.append(f"AI 多讀出 {len(results) - len(ids)} 筆，已忽略")
@@ -283,6 +294,25 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
         if waiting:
             _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：" + "；".join(parts))
     return outgoing
+
+
+def _shift_dates(order: dict[str, Any], shifts: list[tuple[str, int]]) -> dict[str, str]:
+    """相對位移（`bot_ai.relative_date_shift`）套到這張單「目前」的取貨、交貨日期 → 要寫的 {欄位: YYYY-MM-DD}。
+
+    放在這裡（不在 bot_ai）是因為底要用單上現在的日期：AI 讀出來的日期不可信（它不會算，也可能照原文寫），
+    而這裡拿得到單。沒寫是取貨還是交貨（對象是 ""）就兩個都動，單上沒有填的那個日期自然略過；
+    單上的日期空白或格式認不得就不動那一欄。一律是日曆天，不跳週末（跟華碩順延到下個工作日是兩回事）。
+    """
+    fields_of = {"pickup": ("ship_date",), "delivery": ("delivery_date",), "": ("ship_date", "delivery_date")}
+    moved: dict[str, str] = {}
+    for target, days in shifts:
+        for field in fields_of[target]:
+            try:
+                base = date.fromisoformat(str(order.get(field) or "").strip())
+            except ValueError:
+                continue
+            moved[field] = (base + timedelta(days=days)).isoformat()
+    return moved
 
 
 # ---------------------------------------------------------------- 等原訊息讀完才處理的【取消】【異動】

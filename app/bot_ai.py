@@ -102,6 +102,15 @@ AI_DATE = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")
 CHANGE_HEADER = "\n\n【異動內容，以這裡為準】\n"
 
 
+# 【異動】的相對日期位移：「提貨延後一天」「交貨提前 2 天」；關鍵字（提貨…）可省，後面的「日期」可有可無
+RELATIVE_SHIFT = re.compile(
+    r"(提貨|取貨|出車|裝貨|交貨|送貨|到貨|配送)?(?:日期)?(延後|往後|順延|延到後|提前|提早|往前)\s*(\d+|一|兩|二|三|四|五)\s*(?:天|日)")
+SHIFT_TARGETS = {"提貨": "pickup", "取貨": "pickup", "出車": "pickup", "裝貨": "pickup",
+                 "交貨": "delivery", "送貨": "delivery", "到貨": "delivery", "配送": "delivery"}
+SHIFT_EARLIER = ("提前", "提早", "往前")
+SHIFT_NUMBERS = {"一": 1, "兩": 2, "二": 2, "三": 3, "四": 4, "五": 5}
+
+
 def split_change(text):
     """【異動】工作的文字是「原文 + 標題 + 異動內容」：回傳 (原文, 異動內容)；一般的單回傳 (text, None)。"""
     original, found, change = text.partition(CHANGE_HEADER)
@@ -216,6 +225,26 @@ def explicit_dates(text, today):
         if day:
             found.append((day, m.start(), m.end()))
     return found
+
+
+def relative_date_shift(text, today):
+    """【異動】內容裡的相對日期位移（「提貨延後一天」「交貨提前 2 天」）→ [(對象, 天數)]，沒有就回空 list。
+
+    小模型不會算日期（「提貨延後一天」它照樣把日期寫成原來的），所以位移用規則算，不問 AI。這裡只認出位移的字：
+    對象是 "pickup"（提貨、取貨、出車、裝貨）、"delivery"（交貨、送貨、到貨、配送），沒寫關鍵字是 ""（兩個日期都要動，
+    交給呼叫端看單上有哪些日期）；延後、往後、順延、延到後是正的天數，提前、提早、往前是負的。
+    只看異動內容（原文裡的字不算）；異動內容有寫明確的「月/日」就以那個日期為準，不套相對位移（回空 list）。
+    位移的底是呼叫端那張單「目前」的日期，不是 AI 讀出的日期（見 `bot_apply._shift_dates`）。
+    """
+    _, change = split_change(text)
+    if change is None or explicit_dates(change, today):
+        return []
+    shifts = []
+    for m in RELATIVE_SHIFT.finditer(change):
+        days = int(SHIFT_NUMBERS.get(m.group(3)) or m.group(3))
+        if days:
+            shifts.append((SHIFT_TARGETS.get(m.group(1), ""), -days if m.group(2) in SHIFT_EARLIER else days))
+    return shifts
 
 
 def justified_by_words(day, text, today):

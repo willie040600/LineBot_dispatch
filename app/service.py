@@ -676,29 +676,21 @@ def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度
         return _hydrate_order(conn, updated, include_audit=True)
 
 
-def update_order_in(conn: sqlite3.Connection, order_id: int, data: dict[str, Any], actor: str) -> None:
-    """在呼叫端的交易裡改一張單：欄位清理、車次同步、護欄重算、狀態同步、audit、版本 +1。
+# missing_fields 只有機器人寫（看板的 PATCH 不收這個欄位）；跟內部備註一樣，單改它不算實質異動、不用通知司機。
+_EDITABLE_FIELDS = (
+    "customer", "origin", "destination", "ship_date", "return_date",
+    "date_text", "fleet_type", "stated_weight", "stated_pieces",
+    "pallet_text", "note", "internal_note",
+    "pickup_time", "delivery_date", "delivery_time", "quantity_text", "urgent",
+    "missing_fields",
+)
 
-    **不檢查版本、也不檢查是否已結案**：那兩道檢查是擋「人在看板上的操作」，由 `update_order` 在呼叫這裡之前做。
-    LINE 機器人（【異動】）用這裡直接寫：LINE 上已經發生的事一律記錄，一律以交易裡讀到的最新資料為準
-    （`data` 的 `version` 不看）。找不到這張單丟 NotFoundError。
-    """
-    now_str = clock.now_iso()
-    row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
-    if not row:
-        raise db.NotFoundError(f"找不到訂單 #{order_id}")
 
-    # missing_fields 只有機器人寫（看板的 PATCH 不收這個欄位）；跟內部備註一樣，單改它不算實質異動、不用通知司機。
-    editable = (
-        "customer", "origin", "destination", "ship_date", "return_date",
-        "date_text", "fleet_type", "stated_weight", "stated_pieces",
-        "pallet_text", "note", "internal_note",
-        "pickup_time", "delivery_date", "delivery_time", "quantity_text", "urgent",
-        "missing_fields",
-    )
+def _field_updates(row: dict[str, Any], data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """`data` 裡真的跟 `row` 不一樣的欄位（已清理成存進資料庫的樣子）→ (要更新的欄位, 是不是實質異動)。"""
     updates: dict[str, Any] = {}
     material_changed = False
-    for field in editable:
+    for field in _EDITABLE_FIELDS:
         if field in data:
             val = data[field]
             if field in ("stated_weight", "stated_pieces"):
@@ -713,6 +705,28 @@ def update_order_in(conn: sqlite3.Connection, order_id: int, data: dict[str, Any
                 updates[field] = val
                 if field not in ("internal_note", "missing_fields"):
                     material_changed = True
+    return updates, material_changed
+
+
+def order_field_changes(row: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """`update_order_in(data)` 會真的改到的欄位（沒有就是空 dict）。呼叫端用它判斷「這次異動其實沒有變動」，
+    沒變動就不要呼叫 `update_order_in`（它不管有沒有變動都會升版、記一筆「更新為 vN」）。"""
+    return _field_updates(row, data)[0]
+
+
+def update_order_in(conn: sqlite3.Connection, order_id: int, data: dict[str, Any], actor: str) -> None:
+    """在呼叫端的交易裡改一張單：欄位清理、車次同步、護欄重算、狀態同步、audit、版本 +1。
+
+    **不檢查版本、也不檢查是否已結案**：那兩道檢查是擋「人在看板上的操作」，由 `update_order` 在呼叫這裡之前做。
+    LINE 機器人（【異動】）用這裡直接寫：LINE 上已經發生的事一律記錄，一律以交易裡讀到的最新資料為準
+    （`data` 的 `version` 不看）。找不到這張單丟 NotFoundError。
+    """
+    now_str = clock.now_iso()
+    row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+    if not row:
+        raise db.NotFoundError(f"找不到訂單 #{order_id}")
+
+    updates, material_changed = _field_updates(row, data)
 
     if "items" in data and data["items"] is not None:
         _replace_items(conn, order_id, data["items"])

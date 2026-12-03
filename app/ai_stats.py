@@ -5,6 +5,7 @@
 
 兩個 `record_*` 都在**呼叫端的交易**裡寫（同一條連線），而且不論資料多壞都不丟例外：
 統計壞了不能擋住行政核對或看板改車次，頂多少記一筆。
+LINE 【異動】是客戶改的、不是 AI 讀錯，所以套用異動時 `sync_original_after_change` 會把新值也寫進 `ai_original_json`。
 """
 from __future__ import annotations
 
@@ -95,13 +96,41 @@ def record_dispatch_correction(conn: sqlite3.Connection, trip: dict[str, Any], n
         logger.warning("記錄 AI 派車更正失敗，略過", exc_info=True)
 
 
-def _changed_fields(order_row: dict[str, Any]) -> list[str] | None:
-    """目前的欄位跟 AI 原值不一樣的欄位名（依 COMPARED_FIELDS 順序）；原值是空的或不是 JSON 物件回 None。"""
+def sync_original_after_change(conn: sqlite3.Connection, order_row: dict[str, Any], new_values: dict[str, Any]) -> None:
+    """LINE 【異動】是客戶改的，不是 AI 讀錯：把這次覆蓋的欄位新值也寫進 `ai_original_json`，核對時才不會被算成被改。
+
+    只處理 AI 建的單，而且還沒有人工核對紀錄的（核對過就已經記了，之後的異動不回頭改原值）。
+    `new_values` 是這次寫進訂單的欄位（看板欄位名，跟 `ai_original_json` 同一套格式）；
+    原值壞掉或缺漏就不動，也不丟例外。
+    """
+    try:
+        if order_row.get("created_by") != "ai":
+            return
+        order_id = order_row["id"]
+        if db.one(conn, "SELECT id FROM ai_reviews WHERE kind = 'order' AND order_id = ? LIMIT 1", (order_id,)):
+            return
+        original = _load_original(order_row)
+        if original is None:
+            return
+        original.update(new_values)
+        db.update(conn, "orders", order_id, {"ai_original_json": json.dumps(original, ensure_ascii=False)})
+    except Exception:  # noqa: BLE001  統計不能擋住【異動】
+        logger.warning("更新 ai_original_json 失敗，略過", exc_info=True)
+
+
+def _load_original(order_row: dict[str, Any]) -> dict[str, Any] | None:
+    """`ai_original_json` 解成 dict；空的、不是 JSON、不是物件都回 None。"""
     try:
         original = json.loads(order_row.get("ai_original_json") or "")
     except (TypeError, ValueError):
         return None
-    if not isinstance(original, dict):
+    return original if isinstance(original, dict) else None
+
+
+def _changed_fields(order_row: dict[str, Any]) -> list[str] | None:
+    """目前的欄位跟 AI 原值不一樣的欄位名（依 COMPARED_FIELDS 順序）；原值不能用回 None。"""
+    original = _load_original(order_row)
+    if original is None:
         return None
     return [
         field for field in COMPARED_FIELDS
@@ -131,18 +160,22 @@ def accuracy(days: int) -> dict[str, Any]:
     """最近 `days` 天的正確率：AI 建單被核對的情形，以及機器人派車被看板換掉的情形。
 
     期間是「記錄寫入時間」在 `現在 - days 天` 之後（時間字串都是 +08:00，直接比字串）；
-    派車的 `matched` 是期間內派出（`dispatched_at`）、`assigned_by='line'` 的車次數。
+    派車的 `matched` 是 `assigned_by='line'` 的車次裡，期間內派出（`dispatched_at`）或期間內被更正過的，各算一趟。
     沒有分母時百分比是 None，不是除以零。
     """
     since = (clock.now() - timedelta(days=days)).isoformat(timespec="seconds")
     with db.reading() as conn:
         reviews = db.rows(
             conn, "SELECT changed_fields FROM ai_reviews WHERE kind = 'order' AND created_at >= ?", (since,))
+        # 「機器人派的車次」= LINE 派出的車次，期間內派出，或期間內被看板更正過（更正會把 dispatched_at 清掉，不能因此從分母消失）。
+        # 更正數只算對得到 LINE 派車次的紀錄，每趟一次，所以 corrected 一定不超過 matched。
         corrected = conn.execute(
-            "SELECT COUNT(DISTINCT trip_id) FROM ai_reviews WHERE kind = 'dispatch' AND created_at >= ?",
-            (since,)).fetchone()[0]
+            "SELECT COUNT(DISTINCT r.trip_id) FROM ai_reviews r JOIN trips t ON t.id = r.trip_id "
+            "WHERE r.kind = 'dispatch' AND r.created_at >= ? AND t.assigned_by = 'line'", (since,)).fetchone()[0]
         matched = conn.execute(
-            "SELECT COUNT(*) FROM trips WHERE assigned_by = 'line' AND dispatched_at >= ?", (since,)).fetchone()[0]
+            "SELECT COUNT(*) FROM trips t WHERE t.assigned_by = 'line' AND (t.dispatched_at >= ? OR EXISTS ("
+            "SELECT 1 FROM ai_reviews r WHERE r.trip_id = t.id AND r.kind = 'dispatch' AND r.created_at >= ?))",
+            (since, since)).fetchone()[0]
 
     counts = Counter(f for r in reviews for f in r["changed_fields"].split(",") if f in FIELD_LABELS)
     by_field = [

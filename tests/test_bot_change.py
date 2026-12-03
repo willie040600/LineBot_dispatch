@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import io
+import json
 
 import pytest
 
-from app import ai_jobs, bot_apply, db, dispatch, line_ingest, service
+from app import ai_jobs, ai_stats, bot_apply, db, dispatch, line_ingest, service
 from conftest import GROUP, USER, fake_ai, set_role, set_setting, text_event
 
 ORIGINAL_MSG = "客戶：測試光電\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n貨量：4 件／9,495 KG"
@@ -379,6 +380,99 @@ def test_change_overwrites_each_field_that_has_a_value(bot_db, monkeypatch):
     # 來源欄位不變：之後再回覆同一則原訊息，仍然找得到這張單
     assert (after["source_message_id"], after["source_text"]) == ("m-orig", ORIGINAL_MSG)
     assert after["version"] == order["version"] + 1
+
+
+def ai_original(order_id: int) -> dict:
+    return json.loads(get_order(order_id)["ai_original_json"])
+
+
+def test_change_refreshes_ai_original_so_it_is_not_counted_as_misread(bot_db, monkeypatch):
+    """【異動】是客戶改的，不是 AI 讀錯：套用後 ai_original_json 跟著新值，行政沒動就核對 → 沒改。"""
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前", pickup_place="測試新倉", pickup_date="2026/12/11"))])
+    fields = {"customer": "測試光電 A", "origin": "測試甲倉", "destination": "測試乙倉", "ship_date": "2026-12-10",
+              "pickup_time": "09:00", "delivery_time": "", "quantity_text": "4 件／9,495 KG", "note": "", "urgent": False}
+    [order] = make_orders(1, ai_original_json=json.dumps(fields, ensure_ascii=False))
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["delivery_time"] == "15:00前" and after["origin"] == "測試新倉" and after["ship_date"] == "2026-12-11"
+    original = ai_original(order["id"])
+    assert (original["delivery_time"], original["origin"], original["ship_date"]) == ("15:00前", "測試新倉", "2026-12-11")
+    assert original["customer"] == "測試光電 A" and original["pickup_time"] == "09:00"  # 沒被異動的欄位不動
+
+    service.verify_order(order["id"], after["version"], actor="測試行政")  # 行政沒改任何欄位
+    assert ai_stats.accuracy(7)["orders"] == {"reviewed": 1, "unchanged": 1, "unchanged_pct": 100, "by_field": []}
+
+
+def test_bot_order_then_change_then_verify_is_fully_correct(bot_db, monkeypatch):
+    """端到端：機器人讀單建單 → 客戶【異動】交貨時間 → 行政沒改就核對 → 正確率 100%。"""
+    read = ai_order(customer="測試光電 A", pickup_date="2026/12/10", pickup_time="09:00", pickup_place="測試甲倉",
+                    delivery_place="測試乙倉", quantity="4 件／9,495 KG")
+    fake_ai(monkeypatch, [ai_result(read), ai_result(ai_order(delivery_time="15:00前"))])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    run_jobs()
+    with db.reading() as conn:
+        [order] = db.rows(conn, "SELECT * FROM orders")
+    assert order["created_by"] == "ai" and order["delivery_time"] == ""
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+    after = get_order(order["id"])
+    assert after["delivery_time"] == "15:00前"
+    service.verify_order(order["id"], after["version"], actor="測試行政")
+
+    orders = ai_stats.accuracy(7)["orders"]
+    assert orders["reviewed"] == 1 and orders["unchanged_pct"] == 100 and orders["by_field"] == []
+
+
+def test_change_then_human_edit_still_counts_the_human_edit(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+    fields = {"customer": "測試光電 A", "delivery_time": "", "note": ""}
+    [order] = make_orders(1, ai_original_json=json.dumps(fields, ensure_ascii=False))
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+    after = get_order(order["id"])
+    edited = service.update_order(order["id"], {"version": after["version"], "note": "行政補的"})
+    service.verify_order(order["id"], edited["version"], actor="測試行政")
+
+    assert ai_stats.accuracy(7)["orders"]["by_field"] == [{"field": "note", "label": "注意事項", "count": 1}]
+
+
+def test_change_after_review_leaves_ai_original_alone(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+    fields = {"customer": "測試光電 A", "delivery_time": "10:00"}
+    [order] = make_orders(1, ai_original_json=json.dumps(fields, ensure_ascii=False))
+    service.verify_order(order["id"], order["version"], actor="測試行政")  # 已經核對過、記過正確率
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+
+    assert ai_original(order["id"])["delivery_time"] == "10:00"
+
+
+def test_change_on_non_ai_order_does_not_touch_ai_original(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+    [order] = make_orders(1, created_by="manual")
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+
+    assert get_order(order["id"])["delivery_time"] == "15:00前"
+    assert get_order(order["id"])["ai_original_json"] == ""
+
+
+def test_change_with_unusable_ai_original_still_applies(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+    [order] = make_orders(1, ai_original_json="不是 JSON")
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+
+    assert get_order(order["id"])["delivery_time"] == "15:00前"
+    assert get_order(order["id"])["ai_original_json"] == "不是 JSON"
 
 
 def test_change_updates_missing_fields_from_new_result(bot_db, monkeypatch):

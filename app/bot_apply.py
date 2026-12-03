@@ -11,7 +11,7 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from . import ai_jobs, bot_ai, clock, db, line_format, service, settings
+from . import ai_jobs, ai_stats, bot_ai, clock, db, line_format, service, settings
 from .line_send import Outgoing
 
 BOT_ACTOR = "LINE 機器人"
@@ -237,6 +237,7 @@ def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
                 data.update({k: fields[k] for k in _QUANTITY_NUMBERS})
             data["missing_fields"] = fields["missing_fields"]
             service.update_order_in(conn, order_id, data, BOT_ACTOR)
+            ai_stats.sync_original_after_change(conn, order, data)  # 異動是客戶改的，不算 AI 讀錯
             _audit_change(conn, order, data)
             done.append(order["order_no"])
             if names := open_trip_drivers(conn, order_id):

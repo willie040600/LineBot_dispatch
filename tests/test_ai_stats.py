@@ -266,7 +266,48 @@ def test_dispatch_correction_recorded_even_when_new_driver_stays_on_standby():
 
     board_swap(trip_id, "測試阿華")
 
-    assert ai_stats.accuracy(7)["dispatch"]["corrected"] == 1
+    with db.reading() as conn:
+        trip = db.one(conn, "SELECT * FROM trips WHERE id = ?", (trip_id,))
+    assert trip["driver"] == "" and trip["dispatched_at"] is None and trip["assigned_by"] == "line"
+    # dispatched_at 被清成 NULL 了，這一趟仍要留在 matched 裡（被更正的車次不能從分母消失）
+    assert ai_stats.accuracy(7)["dispatch"] == {"matched": 1, "corrected": 1, "corrected_pct": 100}
+
+
+def test_matched_includes_trip_dispatched_before_period_but_corrected_in_it():
+    with clock.at("2026-11-20T10:00:00"):
+        order = ai_order()
+        trip_id = bot_dispatch(order["id"], "測試阿明")
+    with clock.at("2026-12-02T10:00:00"):
+        board_swap(trip_id, "測試阿華")  # 沒核對：新司機待命，dispatched_at 清成 NULL
+
+    with clock.at("2026-12-03T09:00:00"):
+        assert ai_stats.accuracy(7)["dispatch"] == {"matched": 1, "corrected": 1, "corrected_pct": 100}
+        assert ai_stats.accuracy(30)["dispatch"] == {"matched": 1, "corrected": 1, "corrected_pct": 100}
+    with clock.at("2026-12-20T09:00:00"):  # 派車和更正都在期間之外
+        assert ai_stats.accuracy(7)["dispatch"] == {"matched": 0, "corrected": 0, "corrected_pct": None}
+
+
+def test_trip_dispatched_and_corrected_in_period_counts_once_in_matched():
+    order = verify(ai_order())  # 核對過：換司機後 dispatched_at 是新的時間，仍在期間內
+    trip_id = bot_dispatch(order["id"], "測試阿明")
+    board_swap(trip_id, "測試阿華")
+    other = verify(ai_order())
+    bot_dispatch(other["id"], "測試阿美")
+
+    assert ai_stats.accuracy(7)["dispatch"] == {"matched": 2, "corrected": 1, "corrected_pct": 50}
+
+
+def test_corrected_never_exceeds_matched():
+    """更正紀錄對應的車次不是 LINE 派的（或已不存在）就不算：corrected 一定是 matched 的子集。"""
+    order = verify(manual_order())
+    board_trip = service.add_trip(order["id"], {"driver": "測試阿明", "truck_type": "26T 大車"})["trips"][0]["id"]
+    with db.transaction() as conn:
+        ai_stats.record_dispatch_correction(conn, {"id": board_trip, "order_id": order["id"], "assigned_by": "line",
+                                                    "driver": "測試阿明"}, "測試阿華", "測試行政")
+        ai_stats.record_dispatch_correction(conn, {"id": 9999, "order_id": 1, "assigned_by": "line",
+                                                    "driver": "測試阿明"}, "測試阿華", "測試行政")
+
+    assert ai_stats.accuracy(7)["dispatch"] == {"matched": 0, "corrected": 0, "corrected_pct": None}
 
 
 def test_board_assigned_trip_swap_is_not_a_correction():

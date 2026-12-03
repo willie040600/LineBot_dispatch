@@ -314,6 +314,7 @@ def api_list_orders(
     has_return: bool | None = Query(default=None),
     include_archived: bool = Query(default=False),
 ):
+    """看板清單：LINE 上取消的單不在其中，要「已取消」頁籤（`status=cancelled`）才列。"""
     orders = service.list_orders(
         q=q,
         status=status,
@@ -321,6 +322,7 @@ def api_list_orders(
         post_1630=post_1630,
         has_return=has_return,
         include_archived=include_archived,
+        include_cancelled=status == "cancelled",
     )
     return {"orders": orders, "count": len(orders)}
 

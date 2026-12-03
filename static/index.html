@@ -17,9 +17,12 @@
     </div>
 
     <div class="topbar-actions">
-      <div id="aiStatusPill" class="pill pill-muted" title="草稿辨識連線狀態">草稿辨識檢查中…</div>
+      <div id="aiStatusPill" class="pill pill-muted" title="本機 AI 連線狀態">
+        <span id="aiStatusText">AI 檢查中…</span><span id="aiQueueInfo" class="hidden">，排隊 <span id="aiQueueCount">0</span>，<button type="button" class="pill-link" id="btnOpenAiErrors" title="查看失敗的 AI 工作並重試">錯誤 <span id="aiErrorCount">0</span></button></span>
+      </div>
       <button class="btn btn-sm btn-outline hidden" id="btnToggleAi" type="button">⚡ 啟動本機 AI</button>
       <button class="btn btn-secondary" id="btnOpenLineInbox" type="button" title="LINE 收件匣">📡 LINE 收件匣 <span id="lineInboxCount" class="count-badge hidden">0</span></button>
+      <button class="btn btn-secondary" id="btnOpenDrivers" type="button" title="司機今天幾趟、最後回報空車的時間">🚚 司機面板 <span id="driversPickCount" class="count-badge hidden">0</span></button>
       <button class="btn btn-secondary" id="btnOpenRoster">📋 產生大車／小車總表</button>
       <button class="btn btn-secondary" id="btnOpenSnapshots">16:30 快照 / 異動</button>
       <button class="btn btn-secondary" id="btnOpenPushLogs">LINE 推播紀錄</button>
@@ -33,6 +36,14 @@
   <main class="container">
     <!-- KPI 摘要列 -->
     <section class="kpi-grid" id="kpiGrid">
+      <div class="kpi-card kpi-unassigned" id="unassignedCard">
+        <span class="kpi-label">未派（還沒指定司機）｜點下去看清單</span>
+        <div class="unassigned-chips">
+          <button type="button" class="unassigned-chip" data-unassigned-range="today" title="今天和之前漏派的（含日期不明）">今天和之前 <strong id="unassignedToday">-</strong></button>
+          <button type="button" class="unassigned-chip" data-unassigned-range="tomorrow" title="明天要出的車">明天 <strong id="unassignedTomorrow">-</strong></button>
+          <button type="button" class="unassigned-chip" data-unassigned-range="upcoming" title="今天到未來 3 天（含之前漏派的）">未來 3 天 <strong id="unassignedUpcoming">-</strong></button>
+        </div>
+      </div>
       <div class="kpi-card">
         <span class="kpi-label">今日活躍派單</span>
         <strong class="kpi-value" id="kpiTotal">-</strong>
@@ -134,7 +145,10 @@
     <!-- 出車中／已完成區域 -->
     <section class="secondary-section">
       <div class="secondary-header">
-        <h3>出車中 ／ 已完成派單（母單須全數車次完成才可結案）</h3>
+        <div class="tabs" role="group" aria-label="切換出車中、已完成或已取消的派單">
+          <button class="tab-btn active" type="button" data-secondary-tab="active" aria-pressed="true">出車中 ／ 已完成派單</button>
+          <button class="tab-btn" type="button" data-secondary-tab="cancelled" aria-pressed="false">已取消</button>
+        </div>
         <span class="muted" id="secondarySummary">共 0 單</span>
       </div>
       <div class="secondary-grid" id="secondaryGrid"></div>
@@ -280,6 +294,56 @@
     </div>
   </div>
 
+  <!-- 未派清單、司機面板、AI 失敗清單（放在訂單詳情抽屜前面：從這些清單點開一張單，詳情會蓋在它們上面） -->
+  <div class="drawer-backdrop hidden" id="unassignedDrawer">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="unassignedTitle">
+      <div class="drawer-header">
+        <div>
+          <h2 id="unassignedTitle">未派清單</h2>
+          <p class="muted" id="unassignedLabel"></p>
+        </div>
+        <button class="icon-btn" data-close="unassignedDrawer" type="button" aria-label="關閉未派清單">✕</button>
+      </div>
+      <div class="drawer-body">
+        <div class="tabs" role="group" aria-label="選擇範圍">
+          <button class="tab-btn" type="button" data-unassigned-range="today">今天和之前</button>
+          <button class="tab-btn" type="button" data-unassigned-range="tomorrow">明天</button>
+          <button class="tab-btn" type="button" data-unassigned-range="upcoming">未來 3 天</button>
+          <button class="tab-btn" type="button" data-unassigned-range="all">全部</button>
+        </div>
+        <div id="unassignedBody"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- 司機面板 -->
+  <div class="modal-backdrop hidden" id="driversModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="driversTitle">
+      <div class="modal-header">
+        <h3 id="driversTitle">🚚 司機面板</h3>
+        <button class="icon-btn" data-close="driversModal" type="button" aria-label="關閉司機面板">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">今天已派幾趟、最後回報空車的時間；最近回報空車的排最前面，補位時一眼看到誰有空。</p>
+        <div id="driversBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI 失敗的工作（重試） -->
+  <div class="modal-backdrop hidden" id="aiErrorsModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="aiErrorsTitle">
+      <div class="modal-header">
+        <h3 id="aiErrorsTitle">AI 失敗的工作</h3>
+        <button class="icon-btn" data-close="aiErrorsModal" type="button" aria-label="關閉 AI 失敗清單">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">這些訊息讀了 3 次都失敗，單還沒建起來。確認 AI 在線後按「重試」，或到 LINE 收件匣人工處理。</p>
+        <div id="aiErrorsBody"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- 訂單詳情側邊抽屜 -->
   <div class="drawer-backdrop hidden" id="detailDrawer">
     <aside class="drawer">
@@ -389,13 +453,13 @@
         <div class="tab-panel" id="lineTabPending">
           <div id="linePendingList"></div>
           <details class="section-card line-history" id="lineHistoryBox">
-            <summary>最近紀錄（已綁單／回覆／已轉單／忽略）</summary>
+            <summary>最近紀錄（自動處理／已綁單／回覆／已轉單／忽略）</summary>
             <div id="lineHistoryList"></div>
           </details>
         </div>
 
         <div class="tab-panel hidden" id="lineTabGroups">
-          <p class="muted">新群組一律先「忽略（僅紀錄）」。設定為專車／客戶／大車／小車後，該群組的文字、圖片與檔案才會進入待處理訊息。</p>
+          <p class="muted">新群組一律先「忽略（僅紀錄）」，設定角色後機器人才會處理該群組：專車、華碩群的叫車文字會自動建單；大車、小車群的派車訊息和司機回報（收到、結束）由機器人自動處理；客戶群的文字，以及其他群組的圖片與檔案，會進「待處理訊息」，由內勤一鍵轉單（華碩群的 Excel 依設定自動建單）。機器人自動處理的訊息會標示「自動處理」，只留在最近紀錄。</p>
           <div id="lineGroupsList"></div>
         </div>
 

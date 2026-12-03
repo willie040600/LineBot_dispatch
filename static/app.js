@@ -16,6 +16,13 @@
     boardSequence: 0,
     drawerSequence: 0,
     rosterSequence: 0,
+    secondaryTab: "active", // 下方區塊目前的頁籤：active（出車中／已完成）或 cancelled（已取消）
+    secondaryOrders: [],
+    cancelledOrders: null, // null＝還沒抓過
+    unassignedRange: "today",
+    unassignedSequence: 0,
+    driversSequence: 0,
+    aiErrorsSequence: 0,
   };
 
   const EDIT_INPUTS = "#editOrderForm input";
@@ -23,8 +30,10 @@
   const tripLabels = { pending: "待派車", dispatched: "已派未確認", acked: "司機已確認", in_transit: "運送中", completed: "已完成" };
   const sourceLabels = { manual: "手動登錄", line_text: "LINE 訊息", excel: "客戶 Excel", image: "貨物照片", image_manual: "貨物照片", bonsai_27b_draft: "文字辨識草稿", bonsai_27b_image_draft: "圖片辨識草稿" };
   const pushLabels = { preview: "預覽未發送", sent: "已發送", failed: "發送失敗", not_configured: "尚未設定發送" };
-  const lineRoleLabels = { ignored: "忽略（僅紀錄）", 專車: "專車", 客戶: "客戶", 大車: "大車", 小車: "小車" };
-  const lineStatusLabels = { pending: "待處理", converted: "已轉單", bound_order: "防迴圈已綁單", reply_noted: "回覆提示", ignored: "僅紀錄" };
+  const lineRoleLabels = { ignored: "忽略（僅紀錄）", 華碩: "華碩", 專車: "專車", 客戶: "客戶", 大車: "大車", 小車: "小車" };
+  const lineStatusLabels = { pending: "待處理", converted: "已轉單", bound_order: "防迴圈已綁單", reply_noted: "回覆提示", ignored: "僅紀錄", auto: "自動處理" };
+  const aiJobTypeLabels = { order: "讀單", dispatch: "派車配對", change: "異動" };
+  const UNASSIGNED_CHIPS = { today: "unassignedToday", tomorrow: "unassignedTomorrow", upcoming: "unassignedUpcoming" };
   const lineTypeLabels = { text: "文字", image: "圖片", file: "檔案", sticker: "貼圖", other: "其他" };
 
   const $ = (id) => document.getElementById(id);
@@ -87,6 +96,22 @@
     });
   }
 
+  // 事件委派用的按鈕（畫面會重畫，沒辦法一顆顆綁 onBusy）：處理中鎖住按鈕，失敗用 toast 顯示。
+  async function withBusy(button, task) {
+    if (button.dataset.busy) return;
+    const label = button.textContent;
+    button.dataset.busy = "true";
+    button.disabled = true;
+    button.textContent = "處理中…";
+    try { await task(); }
+    catch (e) { toast(e.message, true); }
+    finally {
+      delete button.dataset.busy;
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+
   function applyDemoVisibility() {
     document.querySelectorAll("[data-demo-only]").forEach((el) => el.classList.toggle("hidden", !state.demoMode));
   }
@@ -108,6 +133,7 @@
           else await openOrder(state.currentOrder.id, { background: true });
         }
         if (!$("lineInboxModal").classList.contains("hidden")) await loadLineInbox().catch(() => {});
+        await refreshOpenPanels();
         state.syncToken = res.token;
       }
       $("syncStatus").textContent = `最後同步 ${new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(res.now))}`;
@@ -141,8 +167,7 @@
   }
 
   // ---------------------------------------------------------------- Refresh Board
-  async function loadBoard() {
-    const sequence = ++state.boardSequence;
+  function boardParams() {
     const params = new URLSearchParams();
     const q = $("searchInput").value.trim();
     const fleet = $("fleetFilter").value;
@@ -150,16 +175,32 @@
     if (fleet && fleet !== "全部") params.set("fleet_type", fleet);
     if ($("filterPost1630").checked) params.set("post_1630", "true");
     if ($("filterReturn").checked) params.set("has_return", "true");
+    return params;
+  }
 
-    const [health, listRes] = await Promise.all([
+  // 已取消的單不在預設清單裡；切到「已取消」頁籤才另外抓（搜尋與篩選條件照用）。
+  async function loadCancelledOrders() {
+    const params = boardParams();
+    params.set("status", "cancelled");
+    const res = await api(`/api/orders?${params.toString()}`);
+    return res.orders || [];
+  }
+
+  async function loadBoard() {
+    const sequence = ++state.boardSequence;
+    const [health, listRes, cancelled, side] = await Promise.all([
       api("/api/health"),
-      api(`/api/orders?${params.toString()}`),
+      api(`/api/orders?${boardParams().toString()}`),
+      state.secondaryTab === "cancelled" ? loadCancelledOrders() : null,
+      loadSideSummaries(),
     ]);
 
     if (sequence !== state.boardSequence) return false;
     renderHealth(health);
     state.orders = listRes.orders || [];
+    if (cancelled) state.cancelledOrders = cancelled;
     renderBoard(state.orders);
+    renderSideSummaries(side);
     return true;
   }
 
@@ -180,10 +221,17 @@
     const pill = $("aiStatusPill");
     const aiBtn = $("btnToggleAi");
     state.bonsai = h.bonsai || {};
+    const queue = h.ai_queue || {};
+    const waiting = (queue.pending ?? 0) + (queue.running ?? 0);
+    const failed = queue.error ?? 0;
+    $("aiQueueCount").textContent = waiting;
+    $("aiErrorCount").textContent = failed;
+    $("aiQueueInfo").classList.remove("hidden");
+    $("btnOpenAiErrors").classList.toggle("pill-link-alert", failed > 0);
+    pill.title = `排隊：等著 ${queue.pending ?? 0}、處理中 ${queue.running ?? 0}；錯誤：讀了 3 次都失敗 ${failed}`;
     if (h.bonsai?.online) {
       pill.className = "pill pill-online";
-      pill.textContent = "🟢 本機 AI 在線";
-      pill.title = "可協助讀圖與整理草稿，仍須人工核對";
+      $("aiStatusText").textContent = "🟢 AI 在線";
       if (aiBtn) {
         if (h.bonsai.managed) {
           aiBtn.classList.remove("hidden");
@@ -195,8 +243,7 @@
       }
     } else {
       pill.className = "pill pill-muted";
-      pill.textContent = "⚪ 本機 AI 離線（可手動登錄）";
-      pill.title = "文字與 Excel 讀取、自動核對照常使用";
+      $("aiStatusText").textContent = "⚪ AI 離線";
       if (aiBtn) {
         if (h.bonsai?.can_start) {
           aiBtn.classList.remove("hidden");
@@ -233,11 +280,42 @@
       }
     }
 
-    $("secondarySummary").textContent = `共 ${secondary.length} 單`;
-    const secGrid = $("secondaryGrid");
-    secGrid.innerHTML = secondary.length
-      ? secondary.map(renderCard).join("")
-      : `<div class="empty-col">目前沒有出車中或已完成派單</div>`;
+    state.secondaryOrders = secondary;
+    renderSecondary();
+  }
+
+  // 下方區塊：出車中／已完成，或「已取消」頁籤（LINE 上取消的單，內容與車次已鎖定）。
+  function renderSecondary() {
+    const cancelled = state.secondaryTab === "cancelled";
+    const list = (cancelled ? state.cancelledOrders : state.secondaryOrders) || [];
+    const loading = cancelled && state.cancelledOrders === null;
+    document.querySelectorAll("[data-secondary-tab]").forEach((b) => {
+      const active = b.dataset.secondaryTab === state.secondaryTab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+    $("secondarySummary").textContent = loading
+      ? "讀取中…"
+      : cancelled
+      ? `共 ${list.length} 單｜LINE 上取消的單，內容與車次已鎖定`
+      : `共 ${list.length} 單｜母單須全數車次完成才可結案`;
+    $("secondaryGrid").innerHTML = loading
+      ? ""
+      : list.length
+      ? list.map(renderCard).join("")
+      : `<div class="empty-col">${cancelled ? "目前沒有已取消的派單" : "目前沒有出車中或已完成派單"}</div>`;
+  }
+
+  const TAG_CLASSES = { 急單: "badge-red", 尚未核對: "badge-yellow", "AI 建單": "badge-blue" };
+  const TAG_HINTS = { 尚未核對: "派車時這張單還沒核對；行政之後仍要按「確認核對無誤」" };
+
+  function renderTags(o) {
+    return (o.tags || [])
+      .map((tag) => {
+        const cls = TAG_CLASSES[tag] || (tag.startsWith("缺資料") ? "badge-yellow" : tag.startsWith("換司機") ? "badge-orange" : "");
+        return `<span class="badge ${cls}"${TAG_HINTS[tag] ? ` title="${esc(TAG_HINTS[tag])}"` : ""}>${esc(tag)}</span>`;
+      })
+      .join("");
   }
 
   function renderCard(o) {
@@ -266,6 +344,9 @@
       .filter(Boolean)
       .join("");
 
+    const tagsHtml = renderTags(o);
+    const deliveryText = [o.delivery_date, o.delivery_time].filter(Boolean).join(" ");
+
     const tripHtml = (o.trips || [])
       .map((t) => {
         const leg = t.leg_type === "return" ? "回程" : "去程";
@@ -274,7 +355,7 @@
           t.handoff_status === "handoff_pending_cancel_ack"
             ? `🔒待${esc(t.driver)}取消`
             : esc(tripLabels[t.status] || "待確認");
-        return `<div class="trip-mini"><span>${leg}・${esc(t.truck_type)}</span><span>${esc(drv)} (${tag})</span></div>`;
+        return `<div class="trip-mini"><span>${leg}${t.truck_type ? `・${esc(t.truck_type)}` : ""}</span><span>${esc(drv)} (${tag})</span></div>`;
       })
       .join("");
 
@@ -292,7 +373,11 @@
           <span>📅 ${esc(o.ship_date || "未定")}</span>
           <span>📦 ${esc(o.pallet_text || (o.stated_pieces ? o.stated_pieces + "件" : "未填"))}</span>
           <span>⚖️ ${esc(weightText)}</span>
+          ${o.pickup_time ? `<span title="取貨時間">🕘 取貨 ${esc(o.pickup_time)}</span>` : ""}
+          ${deliveryText ? `<span title="交貨日期時間">🚚 交貨 ${esc(deliveryText)}</span>` : ""}
+          ${o.quantity_text ? `<span title="貨量原文">📋 ${esc(o.quantity_text)}</span>` : ""}
         </div>
+        ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ""}
         ${
           redAlerts.length
             ? `<div class="card-alert">⛔ ${esc(redAlerts[0].title)}：${esc(redAlerts[0].message)}</div>`
@@ -372,7 +457,7 @@
   function renderDrawer(o) {
     state.editItems = (o.items || []).map((i) => ({ ...i }));
     state.originalItems = JSON.stringify(state.editItems);
-    const closed = ["completed", "archived"].includes(o.status);
+    const closed = ["completed", "archived", "cancelled"].includes(o.status);
     $("dOrderNo").textContent = o.order_no;
     $("dVersion").textContent = `v${o.version}`;
     $("dStatus").textContent = o.status_label;
@@ -384,6 +469,8 @@
         ? "badge-purple"
         : o.status === "completed"
         ? "badge-green"
+        : o.status === "cancelled"
+        ? ""
         : "badge-blue");
     $("dPost1630").classList.toggle("hidden", !o.post_1630);
     $("dSubtitle").textContent = `${o.customer}｜${o.origin} → ${o.destination}｜來源：${sourceLabels[o.source] || "匯入草稿"}`;
@@ -408,13 +495,15 @@
           .join("")
       : `<div class="gr-item gr-resolved">✅ 自動核對通過（重量／日期／數量無矛盾）</div>`;
 
+    // 沒核對的單都要有核對按鈕：LINE 上先派出去的單（尚未核對標籤）也在其中，行政之後補核對，結果照樣算進正確率。
+    const dispatchedFirst = Boolean(o.dispatched_unverified) && !o.verified;
     const verifySection =
-      !closed && (o.status === "pending_verify" || o.unresolved_red_count > 0)
+      !closed && (o.status === "pending_verify" || o.unresolved_red_count > 0 || !o.verified)
         ? `<div class="section-card">
-            <h4>人工核對放行（確認無誤後才進入待派車）</h4>
+            <h4>${dispatchedFirst ? "補核對（司機已在 LINE 派出，核對不會擋住出車）" : "人工核對放行（確認無誤後才進入待派車）"}</h4>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
               <input id="verifyNoteInput" class="input" style="flex:1;min-width:200px;" placeholder="若有紅燈，請填寫確認說明（例：已電聯客戶以 4,029 kg 為準）" />
-              <button class="btn btn-success" id="btnVerifyOrder">確認核對無誤 ➔ 待派車</button>
+              <button class="btn btn-success" id="btnVerifyOrder">${dispatchedFirst ? "確認核對無誤" : "確認核對無誤 ➔ 待派車"}</button>
             </div>
           </div>`
         : "";
@@ -534,8 +623,21 @@
       )
       .join("");
 
+    const hintFacts = [
+      o.pickup_time ? `取貨時間：${esc(o.pickup_time)}` : "",
+      o.delivery_date || o.delivery_time ? `交貨：${esc([o.delivery_date, o.delivery_time].filter(Boolean).join(" "))}` : "",
+      o.quantity_text ? `貨量：${esc(o.quantity_text)}` : "",
+    ].filter(Boolean);
+    const hintsHtml = (o.tags || []).length || hintFacts.length
+      ? `<div class="section-card order-hints">
+          ${(o.tags || []).length ? `<div class="card-tags">${renderTags(o)}</div>` : ""}
+          ${hintFacts.length ? `<div class="muted">${hintFacts.join("｜")}</div>` : ""}
+        </div>`
+      : "";
+
     $("drawerContent").innerHTML = `
       <button type="button" id="drawerSyncNotice" class="banner sync-notice hidden">同事剛更新了資料，可點此重新載入</button>
+      ${hintsHtml}
       <div class="section-card">
         <h4>
           <span>一鍵複製標準化 LINE 訊息（先取號再貼群組）</span>
@@ -567,7 +669,7 @@
           ${
             !closed
               ? `<button class="btn btn-sm btn-success" id="btnCompleteOrder">母單結案（須全數車次完成）</button>`
-              : `<span class="badge badge-green">已結案，內容與車次已鎖定</span>`
+              : `<span class="badge ${o.status === "cancelled" ? "badge-red" : "badge-green"}">${o.status === "cancelled" ? "LINE 上已取消，內容與車次已鎖定" : "已結案，內容與車次已鎖定"}</span>`
           }
         </h4>
         ${tripsHtml}
@@ -1018,6 +1120,182 @@
     $("pushModal").classList.remove("hidden");
   }
 
+  // ---------------------------------------------------------------- 未派清單、司機面板、AI 失敗工作
+  const countGroups = (groups) => Object.values(groups || {}).reduce((sum, rows) => sum + rows.length, 0);
+  const shortStamp = (iso) => String(iso || "").replace("T", " ").slice(0, 16);
+
+  // 看板頂部的小提示（未派幾趟、幾位司機等著點「完成哪一趟」）。抓不到不影響主看板，所以這裡不丟錯誤。
+  async function loadSideSummaries() {
+    const [counts, board] = await Promise.all([
+      Promise.all(Object.keys(UNASSIGNED_CHIPS).map((range) =>
+        api(`/api/unassigned?range=${range}`).then((res) => countGroups(res.groups)).catch(() => null))),
+      api("/api/drivers/board").then((res) => res.drivers || []).catch(() => null),
+    ]);
+    return { counts: Object.fromEntries(Object.keys(UNASSIGNED_CHIPS).map((range, i) => [range, counts[i]])), drivers: board };
+  }
+
+  function renderSideSummaries(side) {
+    for (const [range, id] of Object.entries(UNASSIGNED_CHIPS)) {
+      const n = side.counts[range];
+      $(id).textContent = n ?? "-";
+      $(id).parentElement.classList.toggle("has-unassigned", n > 0);
+    }
+    if (side.drivers) renderDriversButton(side.drivers);
+  }
+
+  function renderDriversButton(drivers) {
+    const waiting = drivers.filter((d) => d.needs_pick).length;
+    $("driversPickCount").textContent = waiting;
+    $("driversPickCount").classList.toggle("hidden", !(waiting > 0));
+    $("btnOpenDrivers").title = waiting > 0 ? `${waiting} 位司機回報結束，等著點選完成哪一趟` : "司機今天幾趟、最後回報空車的時間";
+  }
+
+  function refreshOpenPanels() {
+    const isOpen = (id) => !$(id).classList.contains("hidden");
+    const jobs = [];
+    if (isOpen("unassignedDrawer")) jobs.push(loadUnassigned());
+    if (isOpen("driversModal")) jobs.push(loadDrivers());
+    if (isOpen("aiErrorsModal")) jobs.push(loadAiErrors());
+    return Promise.allSettled(jobs);
+  }
+
+  // ---- 未派清單
+  async function openUnassigned(range) {
+    state.unassignedRange = range;
+    document.querySelectorAll("#unassignedDrawer [data-unassigned-range]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.unassignedRange === range));
+    $("unassignedDrawer").classList.remove("hidden");
+    $("unassignedBody").innerHTML = `<p class="muted">讀取中…</p>`;
+    await loadUnassigned();
+  }
+
+  function unassignedWhen(row) {
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(row.ship_date || "") ? row.ship_date.slice(5).replace("-", "/") : row.ship_date || "日期不明";
+    return [day, row.pickup_time].filter(Boolean).join(" ");
+  }
+
+  function renderUnassignedRow(row) {
+    const route = row.origin || row.destination ? `${row.origin || "？"} → ${row.destination || "？"}` : row.quantity_text;
+    return `<button type="button" class="unassigned-row" data-order-id="${esc(row.order_id)}">
+      <span class="unassigned-row-top">
+        <strong>${esc(row.order_no)}</strong>
+        <span class="muted">${esc(unassignedWhen(row))}</span>
+        ${row.urgent ? `<span class="badge badge-red">急單</span>` : ""}
+        ${row.missing_fields ? `<span class="badge badge-yellow">缺${esc(row.missing_fields)}</span>` : ""}
+      </span>
+      <span class="unassigned-row-customer">${esc(row.customer || "（未填客戶）")}</span>
+      ${route ? `<span class="muted">${esc(route)}</span>` : ""}
+    </button>`;
+  }
+
+  async function loadUnassigned() {
+    const sequence = ++state.unassignedSequence;
+    const res = await api(`/api/unassigned?range=${encodeURIComponent(state.unassignedRange)}`);
+    if (sequence !== state.unassignedSequence) return;
+    $("unassignedLabel").textContent = `${res.label}｜共 ${countGroups(res.groups)} 趟`;
+    $("unassignedBody").innerHTML = Object.entries(res.groups || {})
+      .map(([title, rows]) => `<section class="unassigned-group">
+        <h4><span>${esc(title)}</span><span class="col-count">${rows.length}</span></h4>
+        ${rows.length ? rows.map(renderUnassignedRow).join("") : `<p class="muted">沒有</p>`}
+      </section>`)
+      .join("");
+  }
+
+  // ---- 司機面板
+  function reportTime(iso) {
+    if (!iso) return "";
+    const day = iso.slice(0, 10);
+    return `${day === taipeiToday() ? "今天" : day.slice(5).replace("-", "/")} ${iso.slice(11, 16)}`;
+  }
+
+  function driverTripLabel(t) {
+    return [t.order_no, t.customer, t.destination ? `→ ${t.destination}` : ""].filter(Boolean).join(" ");
+  }
+
+  function renderDriverCard(d) {
+    const open = d.open_trips || [];
+    const report = d.last_empty_at
+      ? `最後回報：${esc(reportTime(d.last_empty_at))}${d.last_report_text ? `「${esc(d.last_report_text)}」` : ""}`
+      : "還沒回報過空車";
+    let tripsHtml = "";
+    if (d.needs_pick) {
+      tripsHtml = `<div class="driver-pick" role="group" aria-label="${esc(d.name)} 手上的車次">
+        <strong>司機 ${esc(d.name)} 回報結束，請點選完成哪一趟</strong>
+        ${open.map((t) => `<div class="driver-pick-row">
+          <button type="button" class="link-btn" data-order-id="${esc(t.order_id)}" title="開啟這張單">${esc(driverTripLabel(t))}</button>
+          <button type="button" class="btn btn-sm btn-success" data-complete-trip="${esc(t.trip_id)}">完成</button>
+        </div>`).join("")}
+      </div>`;
+    } else if (open.length) {
+      tripsHtml = `<div class="muted driver-open">手上還有 ${open.length} 趟：${open.map((t) =>
+        `<button type="button" class="link-btn" data-order-id="${esc(t.order_id)}">${esc(driverTripLabel(t))}</button>`).join("、")}</div>`;
+    }
+    return `<div class="driver-card ${d.needs_pick ? "needs-pick" : ""}">
+      <div class="driver-head">
+        <strong>${esc(d.name)}</strong>
+        ${d.fleet ? `<span class="badge">${esc(d.fleet)}</span>` : ""}
+        ${d.area ? `<span class="muted">${esc(d.area)}</span>` : ""}
+        <span class="driver-trips">今天 ${esc(d.trips_today)} 趟</span>
+      </div>
+      <div class="muted">${report}</div>
+      ${tripsHtml}
+    </div>`;
+  }
+
+  async function loadDrivers() {
+    const sequence = ++state.driversSequence;
+    const res = await api("/api/drivers/board");
+    if (sequence !== state.driversSequence) return;
+    const list = res.drivers || [];
+    renderDriversButton(list);
+    $("driversBody").innerHTML = list.length
+      ? list.map(renderDriverCard).join("")
+      : `<p class="muted">目前沒有司機。司機第一次在大車、小車群組出現時，會自動建檔。</p>`;
+  }
+
+  async function openDrivers() {
+    $("driversModal").classList.remove("hidden");
+    $("driversBody").innerHTML = `<p class="muted">讀取中…</p>`;
+    await loadDrivers();
+  }
+
+  // ---- AI 失敗的工作
+  function renderAiJob(job) {
+    return `<div class="section-card ai-job">
+      <h4>
+        <span>#${esc(job.id)}｜${esc(aiJobTypeLabels[job.type] || job.type)}${job.group_role ? `｜${esc(lineRoleLabels[job.group_role] || job.group_role)}群` : ""}</span>
+        <button type="button" class="btn btn-sm btn-primary" data-ai-retry="${esc(job.id)}">重試</button>
+      </h4>
+      <div class="muted">失敗 ${esc(job.attempts)} 次｜${esc(shortStamp(job.finished_at || job.created_at))}</div>
+      <div class="line-event-text ai-job-text">${esc(job.text)}</div>
+      ${job.error ? `<div class="ai-job-error">${esc(job.error)}</div>` : ""}
+    </div>`;
+  }
+
+  async function loadAiErrors() {
+    const sequence = ++state.aiErrorsSequence;
+    const res = await api("/api/ai/jobs?status=error&limit=100");
+    if (sequence !== state.aiErrorsSequence) return;
+    const jobs = res.jobs || [];
+    $("aiErrorsBody").innerHTML = jobs.length ? jobs.map(renderAiJob).join("") : `<p class="muted">目前沒有失敗的 AI 工作 👍</p>`;
+  }
+
+  async function openAiErrors() {
+    $("aiErrorsModal").classList.remove("hidden");
+    $("aiErrorsBody").innerHTML = `<p class="muted">讀取中…</p>`;
+    await loadAiErrors();
+  }
+
+  async function retryAiJob(jobId) {
+    try {
+      await api(`/api/ai/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST" });
+      toast("已重新排進 AI 佇列");
+    } finally {
+      // 失敗（例如同事已經按過重試，409）時也重抓，畫面才不會停在過期的清單。
+      await Promise.allSettled([loadAiErrors(), loadBoard()]);
+    }
+  }
+
   // ---------------------------------------------------------------- LINE 收件匣
   function relayStatusText(relay) {
     if (!relay.configured) return "⚪ 尚未連接 LINE 中繼站（可先用示範模擬體驗流程）";
@@ -1061,7 +1339,7 @@
             <button class="btn btn-sm btn-primary" type="button" data-line-action="convert" data-event-id="${esc(e.event_id)}">一鍵轉成訂單</button>
             <button class="btn btn-sm btn-ghost" type="button" data-line-action="ignore" data-event-id="${esc(e.event_id)}">忽略</button>
           </div>`
-        : `<div class="line-event-actions"><span class="badge ${e.status === "reply_noted" ? "badge-line" : e.status === "converted" ? "badge-green" : ""}">${esc(lineStatusLabels[e.status] || e.status)}</span>
+        : `<div class="line-event-actions"><span class="badge ${e.status === "reply_noted" ? "badge-line" : e.status === "converted" ? "badge-green" : e.status === "auto" ? "badge-blue" : ""}">${esc(lineStatusLabels[e.status] || e.status)}</span>
             ${e.linked_order_no ? `<span class="muted">→ ${esc(e.linked_order_no)}</span>` : ""}</div>`}
     </div>`;
   }
@@ -1229,7 +1507,7 @@
     });
 
     // 分頁只切換同一個視窗內的頁籤（新增派單與 LINE 收件匣各自獨立）。
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
+    document.querySelectorAll(".tab-btn[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const scope = btn.closest(".modal") || document;
         scope.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
@@ -1244,20 +1522,9 @@
       try { await loadLineInbox(); }
       catch (e) { toast(e.message, true); }
     });
-    $("lineInboxModal").addEventListener("click", async (ev) => {
+    $("lineInboxModal").addEventListener("click", (ev) => {
       const button = ev.target.closest("[data-line-action]");
-      if (!button || button.dataset.busy) return;
-      const label = button.textContent;
-      button.dataset.busy = "true";
-      button.disabled = true;
-      button.textContent = "處理中…";
-      try { await handleLineAction(button); }
-      catch (e) { toast(e.message, true); }
-      finally {
-        delete button.dataset.busy;
-        button.disabled = false;
-        button.textContent = label;
-      }
+      if (button) withBusy(button, () => handleLineAction(button));
     });
 
     $("btnFillSampleText").addEventListener("click", () => {
@@ -1432,6 +1699,52 @@
       toast(`已以最新版 v${latest.version} 為基準合併存檔！`);
       await refreshAfterAction(orderId);
     });
+
+    // 未派清單：頂部小數字與抽屜裡的頁籤都用 data-unassigned-range；點清單裡的單，訂單詳情會蓋在抽屜上面。
+    document.querySelectorAll("[data-unassigned-range]").forEach((btn) =>
+      btn.addEventListener("click", () => openUnassigned(btn.dataset.unassignedRange).catch((e) => toast(e.message, true))));
+    $("unassignedBody").addEventListener("click", (ev) => {
+      const row = ev.target.closest("[data-order-id]");
+      if (row) openOrder(Number(row.dataset.orderId)).catch((e) => toast(e.message, true));
+    });
+
+    $("btnOpenDrivers").addEventListener("click", () => openDrivers().catch((e) => toast(e.message, true)));
+    $("driversBody").addEventListener("click", (ev) => {
+      const done = ev.target.closest("[data-complete-trip]");
+      if (done) {
+        withBusy(done, async () => {
+          try {
+            await sendJson(`/api/trips/${encodeURIComponent(done.dataset.completeTrip)}`, { status: "completed" }, "PATCH");
+          } catch (e) {
+            // LINE 上派出去的單可能還沒核對；看板的規則是核對完才能標完成，指給使用者下一步。
+            if (e.code === "ORDER_NOT_VERIFIED") e.message += "（點左邊的單號，開啟這張單核對）";
+            throw e;
+          }
+          toast("已標記這一趟完成");
+          await Promise.all([loadDrivers(), loadBoard()]);
+        });
+        return;
+      }
+      const link = ev.target.closest("[data-order-id]");
+      if (link) openOrder(Number(link.dataset.orderId)).catch((e) => toast(e.message, true));
+    });
+
+    $("btnOpenAiErrors").addEventListener("click", () => openAiErrors().catch((e) => toast(e.message, true)));
+    $("aiErrorsBody").addEventListener("click", (ev) => {
+      const retry = ev.target.closest("[data-ai-retry]");
+      if (retry) withBusy(retry, () => retryAiJob(retry.dataset.aiRetry));
+    });
+
+    document.querySelectorAll("[data-secondary-tab]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.secondaryTab = btn.dataset.secondaryTab;
+        renderSecondary();
+        if (state.secondaryTab === "cancelled") {
+          loadCancelledOrders()
+            .then((list) => { state.cancelledOrders = list; renderSecondary(); })
+            .catch((e) => toast(e.message, true));
+        }
+      }));
 
     pollSync();
     setInterval(pollSync, 8000);

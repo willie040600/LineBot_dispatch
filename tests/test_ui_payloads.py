@@ -1,0 +1,148 @@
+"""看板畫面用的 API 輸出：卡片標籤、已取消的單、同步指紋（全為虛構資料）。"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import ai_jobs, clock, db, dispatch, drivers, line_format, service
+from app import main as app_main
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TAISONG_DB_PATH", str(tmp_path / "ui.db"))
+    monkeypatch.setenv("TAISONG_DEMO_MODE", "0")
+    monkeypatch.setenv("TAISONG_BACKGROUND", "0")
+    with TestClient(app_main.app) as c:
+        yield c
+
+
+def make_order(**changes) -> dict:
+    data = {
+        "customer": "測試客戶甲", "origin": "測試甲倉", "destination": "測試乙倉",
+        "ship_date": clock.today().isoformat(), "stated_weight": 100, "stated_pieces": 2,
+    }
+    return service.create_order({**data, **changes})
+
+
+def line_dispatch(order_id: int, driver: str) -> None:
+    """模擬機器人在 LINE 上把單派給司機（沒核對也照樣記錄）。"""
+    with db.transaction() as conn:
+        dispatch.record_dispatch(conn, order_id, driver, "大車", f"m-{driver}")
+
+
+def set_order(order_id: int, **values) -> None:
+    with db.transaction() as conn:
+        db.update(conn, "orders", order_id, values)
+
+
+def tags_of(client: TestClient, order_id: int) -> list[str]:
+    return client.get(f"/api/orders/{order_id}").json()["tags"]
+
+
+# ---------------------------------------------------------------- 卡片標籤
+def test_hydrated_order_tags(client):
+    order = make_order(urgent=True, missing_fields="取貨地點、貨量", created_by="ai")
+    line_dispatch(order["id"], "測試阿明")
+    line_dispatch(order["id"], "測試小華")  # 改派
+
+    expected = ["急單", "缺資料：取貨地點、貨量", "尚未核對", "換司機，請確認原司機已知道", "AI 建單"]
+    assert tags_of(client, order["id"]) == expected
+    listed = {o["id"]: o for o in client.get("/api/orders").json()["orders"]}
+    assert listed[order["id"]]["tags"] == expected
+    assert listed[order["id"]]["status"] == "dispatched_unacked"
+
+
+def test_plain_order_has_no_tags(client):
+    order = make_order()
+    assert order["tags"] == []
+    assert tags_of(client, order["id"]) == []
+
+
+def test_unverified_tag_means_dispatched_unverified_and_not_verified(client):
+    """已核對、卻因為紅燈而被標 dispatched_unverified 的單，不是「尚未核對」。"""
+    order = make_order()
+    set_order(order["id"], dispatched_unverified=1, verified=0)
+    assert tags_of(client, order["id"]) == ["尚未核對"]
+    set_order(order["id"], dispatched_unverified=1, verified=1)
+    assert tags_of(client, order["id"]) == []
+    set_order(order["id"], dispatched_unverified=0, verified=0)
+    assert tags_of(client, order["id"]) == []
+
+
+def test_reassigned_tag_needs_a_reassigned_trip(client):
+    order = make_order()
+    line_dispatch(order["id"], "測試阿明")
+    assert "換司機，請確認原司機已知道" not in tags_of(client, order["id"])
+    line_dispatch(order["id"], "測試小華")
+    assert "換司機，請確認原司機已知道" in tags_of(client, order["id"])
+
+
+# ---------------------------------------------------------------- 已取消
+def test_cancelled_label():
+    assert line_format.STATUS_LABELS["cancelled"] == "已取消"
+
+
+def test_cancelled_not_on_board_default_list(client):
+    keep, gone = make_order(), make_order(customer="測試客戶乙")
+    set_order(gone["id"], status="cancelled")
+
+    default = client.get("/api/orders").json()
+    assert [o["id"] for o in default["orders"]] == [keep["id"]] and default["count"] == 1
+
+    cancelled = client.get("/api/orders?status=cancelled").json()
+    assert [o["id"] for o in cancelled["orders"]] == [gone["id"]]
+    assert cancelled["orders"][0]["status_label"] == "已取消"
+    # 其他狀態的篩選也不會把已取消的單帶出來
+    assert client.get("/api/orders?status=pending_verify").json()["count"] == 1
+    # 單張查詢照舊可以開（抽屜要看得到）
+    assert client.get(f"/api/orders/{gone['id']}").json()["status"] == "cancelled"
+
+
+# ---------------------------------------------------------------- 同步指紋
+def token(client: TestClient) -> str:
+    return client.get("/api/sync/token").json()["token"]
+
+
+def enqueue(event_id: str) -> None:
+    with db.transaction() as conn:
+        ai_jobs.enqueue(conn, event_id=event_id, type="order", group_role="專車",
+                        message_id=f"m-{event_id}", user_id="Utest", text="測試訊息")
+
+
+def test_sync_token_changes_with_ai_jobs(client):
+    empty = token(client)
+    assert empty == "0:"  # 沒有任何資料時維持原樣
+    enqueue("e-1")
+    queued = token(client)
+    assert queued != empty and token(client) == queued  # 同樣的資料，連讀幾次指紋不變
+
+    job = ai_jobs.claim_next()
+    assert job is not None
+    running = token(client)
+    assert running != queued
+
+    for _ in range(ai_jobs.MAX_ATTEMPTS):
+        ai_jobs.mark_failed(job["id"], "測試失敗")
+    failed = token(client)
+    assert failed not in (queued, running)
+
+    ai_jobs.retry(job["id"])  # error → pending：頂部的錯誤數要跟著變
+    retried = token(client)
+    assert retried != failed
+
+
+def test_sync_token_changes_with_drivers_even_within_the_same_second(client):
+    with clock.at("2026-12-09T12:00:00"):
+        before = token(client)
+        created = drivers.create_driver({"name": "測試阿明"})
+        after_create = token(client)
+        drivers.update_driver(created["id"], {"area": "桃園"})
+        after_update = token(client)
+        with db.transaction() as conn:
+            drivers.record_report(conn, "測試阿明", "測試阿明 完成", "2026-12-09T12:00:00")
+        after_report = token(client)
+        assert token(client) == after_report
+    assert len({before, after_create, after_update, after_report}) == 4

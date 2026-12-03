@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import sqlite3
@@ -37,11 +38,26 @@ def sync_token() -> dict[str, Any]:
             (SELECT COALESCE(MAX(id), 0) FROM audit_logs) AS audit_id,
             (SELECT COALESCE(MAX(updated_at), '') FROM orders) AS order_updated,
             (SELECT COALESCE(MAX(rowid), 0) FROM line_events) AS line_max,
-            (SELECT COUNT(*) FROM line_events WHERE status = 'pending') AS line_pending""").fetchone()
+            (SELECT COUNT(*) FROM line_events WHERE status = 'pending') AS line_pending,
+            (SELECT COALESCE(MAX(id), 0) FROM ai_jobs) AS job_max,
+            (SELECT COALESCE(MAX(COALESCE(finished_at, started_at, created_at)), '') FROM ai_jobs) AS job_updated,
+            (SELECT COUNT(*) FROM ai_jobs WHERE status = 'pending') AS job_pending,
+            (SELECT COUNT(*) FROM ai_jobs WHERE status = 'running') AS job_running,
+            (SELECT COUNT(*) FROM ai_jobs WHERE status = 'error') AS job_error""").fetchone()
+        driver_rows = conn.execute(
+            "SELECT id, name, aliases, line_user_id, fleet, area, active, last_empty_at, last_report_text, updated_at "
+            "FROM drivers ORDER BY id").fetchall()
     token = f"{row['audit_id']}:{row['order_updated']}"
     if row["line_max"]:
         # 新 LINE 訊息進來或收件匣有變動時，看板 8 秒內就會重新整理。
         token += f":L{row['line_max']}-{row['line_pending']}"
+    if row["job_max"]:
+        # AI 工作排進來、開始、做完、失敗或按了重試（頂部的排隊數與錯誤數會變）。
+        token += f":J{row['job_max']}-{row['job_pending']}.{row['job_running']}.{row['job_error']}-{row['job_updated']}"
+    if driver_rows:
+        # 司機名單或最後回報有變動（司機面板）。司機沒有版本號，同一秒內連改兩次時間戳不會變，所以整列內容一起算。
+        digest = hashlib.sha1(repr([tuple(r) for r in driver_rows]).encode("utf-8"), usedforsecurity=False).hexdigest()[:10]
+        token += f":D{digest}"
     return {"token": token, "now": clock.now_iso(), "pending_line_events": row["line_pending"]}
 
 
@@ -182,6 +198,7 @@ def _hydrate_order(conn: sqlite3.Connection, row: dict[str, Any], include_audit:
     )
     order["all_trips_completed"] = bool(trips) and all(t.get("status") == "completed" for t in trips)
     order["status_label"] = line_format.STATUS_LABELS.get(order["status"], order["status"])
+    order["tags"] = _order_tags(order, trips)
     order["line_text"] = line_format.format_line_message(order)
     if include_audit:
         order["audit_logs"] = db.rows(
@@ -196,6 +213,23 @@ def _hydrate_order(conn: sqlite3.Connection, row: dict[str, Any], include_audit:
             (order["id"],),
         )
     return order
+
+
+def _order_tags(order: dict[str, Any], trips: list[dict[str, Any]]) -> list[str]:
+    """卡片上的提示標籤（順序固定）。「尚未核對」只看 dispatched_unverified 且沒核對：
+    已核對、卻因為紅燈而被標上 dispatched_unverified 的單，不是尚未核對。"""
+    tags = []
+    if order.get("urgent"):
+        tags.append("急單")
+    if str(order.get("missing_fields") or "").strip():
+        tags.append(f"缺資料：{order['missing_fields'].strip()}")
+    if order.get("dispatched_unverified") and not order["verified"]:
+        tags.append("尚未核對")
+    if any(t.get("reassigned_via_line") for t in trips):
+        tags.append("換司機，請確認原司機已知道")
+    if order.get("created_by") == "ai":
+        tags.append("AI 建單")
+    return tags
 
 
 def get_order_by_id(order_id: int, include_audit: bool = True) -> dict[str, Any]:
@@ -216,7 +250,8 @@ def list_orders(
     include_archived: bool = False,
     include_cancelled: bool = True,
 ) -> list[dict[str, Any]]:
-    """`include_cancelled` 預設 True：看板清單怎麼處理取消的單是 Task 16 的事；匯出與健康檢查的計數明確傳 False。"""
+    """`include_cancelled` 預設 True；看板清單（GET /api/orders）預設不列已取消的單，只有 `status=cancelled` 才列，
+    匯出與健康檢查的計數也明確傳 False。"""
     with db.reading() as conn:
         rows = db.rows(conn, "SELECT * FROM orders ORDER BY id DESC")
         orders = [_hydrate_order(conn, r, include_audit=False) for r in rows]

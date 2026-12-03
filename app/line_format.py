@@ -16,6 +16,7 @@ STATUS_LABELS = {
     "in_progress": "出車中",
     "completed": "已完成",
     "archived": "已封存",
+    "cancelled": "已取消",
 }
 
 TRIP_STATUS_LABELS = {

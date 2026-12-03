@@ -72,6 +72,16 @@ def test_unverified_tag_means_dispatched_unverified_and_not_verified(client):
     assert tags_of(client, order["id"]) == []
 
 
+@pytest.mark.parametrize("status", ["completed", "archived"])
+def test_reassigned_tag_is_not_shown_on_a_finished_order(client, status):
+    order = make_order()
+    line_dispatch(order["id"], "測試阿明")
+    line_dispatch(order["id"], "測試小華")
+    assert "換司機，請確認原司機已知道" in tags_of(client, order["id"])
+    set_order(order["id"], status=status)
+    assert "換司機，請確認原司機已知道" not in tags_of(client, order["id"])
+
+
 def test_reassigned_tag_needs_a_reassigned_trip(client):
     order = make_order()
     line_dispatch(order["id"], "測試阿明")
@@ -146,3 +156,68 @@ def test_sync_token_changes_with_drivers_even_within_the_same_second(client):
         after_report = token(client)
         assert token(client) == after_report
     assert len({before, after_create, after_update, after_report}) == 4
+
+
+# ---------------------------------------------------------------- 完成車次不被核對／紅燈擋下
+def trip_of(order_id: int) -> dict:
+    with db.reading() as conn:
+        return db.rows(conn, "SELECT * FROM trips WHERE order_id = ? ORDER BY seq", (order_id,))[0]
+
+
+def patch_trip(client: TestClient, trip_id: int, **body):
+    return client.patch(f"/api/trips/{trip_id}", json=body)
+
+
+def test_completing_a_trip_of_an_unverified_dispatched_order_is_allowed(client):
+    order = make_order()
+    line_dispatch(order["id"], "測試阿明")
+    trip = trip_of(order["id"])
+    assert not service.get_order_by_id(order["id"])["verified"]
+
+    res = patch_trip(client, trip["id"], status="completed")
+    assert res.status_code == 200, res.text
+    assert trip_of(order["id"])["status"] == "completed"
+    assert res.json()["tags"] == ["尚未核對"]  # 沒核對的事實不會被這一步洗掉，行政之後還是要核對
+
+
+def test_completing_a_trip_of_an_order_with_a_red_light_is_allowed(client):
+    order = make_order(stated_weight=100, items=[{"name": "測試貨甲", "weight_kg": 50}, {"name": "測試貨乙", "weight_kg": 30}])
+    assert service.get_order_by_id(order["id"])["unresolved_red_count"] > 0
+    line_dispatch(order["id"], "測試阿明")
+    trip = trip_of(order["id"])
+
+    res = patch_trip(client, trip["id"], status="completed")
+    assert res.status_code == 200, res.text
+    assert trip_of(order["id"])["status"] == "completed"
+    assert res.json()["unresolved_red_count"] > 0  # 紅燈照舊還在
+
+
+def test_other_status_changes_of_an_unverified_order_are_still_blocked(client):
+    order = make_order()
+    line_dispatch(order["id"], "測試阿明")
+    trip = trip_of(order["id"])
+
+    res = patch_trip(client, trip["id"], status="in_transit")
+    assert res.status_code == 409 and res.json()["code"] == "ORDER_NOT_VERIFIED"
+    assert trip_of(order["id"])["status"] == "dispatched"
+
+
+def test_completing_while_the_same_request_changes_details_is_still_gated(client):
+    order = make_order()
+    line_dispatch(order["id"], "測試阿明")
+    trip = trip_of(order["id"])
+
+    res = patch_trip(client, trip["id"], status="completed", load_note="多帶一箱")
+    assert res.status_code == 409 and res.json()["code"] == "ORDER_NOT_VERIFIED"
+    assert trip_of(order["id"])["status"] == "dispatched"
+
+
+def test_completing_a_trip_in_a_pending_handoff_is_still_refused(client):
+    order = make_order()
+    line_dispatch(order["id"], "測試阿明")
+    trip = trip_of(order["id"])
+    service.initiate_handoff(trip["id"], standby_driver="測試小華", reason="測試換車")
+
+    res = patch_trip(client, trip["id"], status="completed")
+    assert res.status_code == 409 and res.json()["code"] == "CANCEL_ACK_REQUIRED"
+    assert trip_of(order["id"])["status"] == "dispatched"

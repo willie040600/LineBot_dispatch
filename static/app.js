@@ -1713,13 +1713,7 @@
       const done = ev.target.closest("[data-complete-trip]");
       if (done) {
         withBusy(done, async () => {
-          try {
-            await sendJson(`/api/trips/${encodeURIComponent(done.dataset.completeTrip)}`, { status: "completed" }, "PATCH");
-          } catch (e) {
-            // LINE 上派出去的單可能還沒核對；看板的規則是核對完才能標完成，指給使用者下一步。
-            if (e.code === "ORDER_NOT_VERIFIED") e.message += "（點左邊的單號，開啟這張單核對）";
-            throw e;
-          }
+          await sendJson(`/api/trips/${encodeURIComponent(done.dataset.completeTrip)}`, { status: "completed" }, "PATCH");
           toast("已標記這一趟完成");
           await Promise.all([loadDrivers(), loadBoard()]);
         });

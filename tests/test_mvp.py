@@ -334,8 +334,12 @@ def test_p1_01_order_turning_red_blocks_further_trip_progress(client: TestClient
     )
     assert res.json()["status"] == "pending_verify"
     trip_url = f"/api/trips/{order['trips'][0]['id']}"
-    for status in ("acked", "in_transit", "completed"):
+    for status in ("acked", "in_transit"):
         _assert_conflict(client.patch(trip_url, json={"status": status}), "ORDER_NOT_VERIFIED")
+    # 標成完成是記錄已經發生的事（spec 5.6／5.6.1），不被核對／紅燈擋下；母單仍留在待核對
+    done = client.patch(trip_url, json={"status": "completed"})
+    assert done.status_code == 200
+    assert done.json()["trips"][0]["status"] == "completed" and done.json()["status"] == "pending_verify"
 
 
 def test_p1_01_return_trip_without_date_cannot_dispatch(client: TestClient):

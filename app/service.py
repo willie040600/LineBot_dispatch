@@ -225,7 +225,8 @@ def _order_tags(order: dict[str, Any], trips: list[dict[str, Any]]) -> list[str]
         tags.append(f"缺資料：{order['missing_fields'].strip()}")
     if order.get("dispatched_unverified") and not order["verified"]:
         tags.append("尚未核對")
-    if any(t.get("reassigned_via_line") for t in trips):
+    # 單已經完成或封存，就沒有「請確認原司機已知道」的事了
+    if order["status"] not in ("completed", "archived") and any(t.get("reassigned_via_line") for t in trips):
         tags.append("換司機，請確認原司機已知道")
     if order.get("created_by") == "ai":
         tags.append("AI 建單")
@@ -1055,7 +1056,13 @@ def update_trip(trip_id: int, data: dict[str, Any], actor: str = "內勤調度�
             order_updates.update(_post_1630_fields(conn, now_str))
         db.update(conn, "orders", order_id, order_updates)
 
-        if driver_changed or status_changed:
+        # 只是把已派司機的車次標成完成：車已經跑完了（多半是 LINE 上先派的、還沒核對），事實不能被核對／紅燈擋下
+        # （spec 5.6、5.6.1）。其他狀態或司機的變動，以及同一次請求還改了內容的，照舊要過放行檢查。
+        only_completing = (
+            new_status == "completed" and status_changed and not newly_dispatched
+            and not driver_changed and not details_changed and bool(driver)
+        )
+        if (driver_changed or status_changed) and not only_completing:
             _assert_dispatch_ready(conn, order_id, trip_id, actor)
         else:
             _recompute_guardrails(conn, order_id, preserve_resolved=True)

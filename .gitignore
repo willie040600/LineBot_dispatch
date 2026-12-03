@@ -1,0 +1,11 @@
+.superpowers/
+.venv/
+data/
+*.db
+*.db-*
+local_settings.env
+models/
+engines/
+*.log
+logs/
+__pycache__/

@@ -13,6 +13,8 @@ import 時把處理程式註冊到 `ai_jobs.HANDLERS['dispatch']`；處理程式
 司機在群組的回報（F6）也寫在這裡：`driver_ack`（回「收到」→ 他最近一則派車訊息點名的車次變 acked）、
 `driver_done`（回「XX 結束」→ 對得到的那一趟變 completed）；都不跑 AI、不擋任何事，司機不回也沒關係。
 取消的單的車次狀態會停在 dispatched／acked（車次沒有取消狀態），所以所有查車次的地方都要排除母單已結案或取消的。
+
+自動結案（`auto_close_past`，spec 5.6.1）：司機多半不回「結束」，每天 03:00 由排程把日期已過、已派司機的車次標成完成。
 """
 from __future__ import annotations
 
@@ -25,6 +27,8 @@ from .line_send import Outgoing
 
 MATCH_LOOKBACK_DAYS = 2  # 出車日在前天以後的單才拿來配（同舊機器人 openOrdersForAi_）
 _FLEET_UNSET = ("未指定", "")
+AUTO_CLOSE_ACTOR = "自動結案（日期已過）"
+UNVERIFIED_NOTE = "未核對即結案"
 
 
 def open_orders_for_matching(conn: sqlite3.Connection, today: date) -> list[dict[str, Any]]:
@@ -310,6 +314,61 @@ def unassigned_reply(conn: sqlite3.Connection, driver: str, today: date) -> str:
         return ""
     lines = [f"・{o['order_no']} {o['customer']} {o['pickup_time']} {o['origin']}" for o in left[:UNASSIGNED_LIST_LIMIT]]
     return f"{driver} 已空車，今天還有 {len(left)} 趟沒派：\n" + "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 自動結案（spec 5.6.1）
+def auto_close_past(today: date) -> int:
+    """車次日期已過（`trip_date < today`）、狀態是 dispatched／acked／in_transit、而且有司機的車次 → `completed`；
+    母單的車次全部完成就跟著 `completed`（不用先核對，沒核對的在稽核紀錄加註「未核對即結案」）。回傳結案了幾趟車次。
+
+    日期已過但沒有司機的車次不動：那正是漏派，要留在未派清單。沒有日期、日期寫壞的車次不算「已過」；
+    母單已結案或取消的車次也不碰（取消的單，車次狀態還停在 dispatched，車次沒有取消狀態）。
+    母單還有別的車次沒完成（例如回程是未來的日期）時，只結這幾趟，母單照車次狀態同步。
+    一個交易做完：中途失敗全部復原。操作者記「自動結案（日期已過）」；跟機器人一樣不比對版本號，母單版本 +1。
+    """
+    live = ", ".join("?" for _ in service.LIVE_TRIP_STATUSES)
+    closed = ", ".join("?" for _ in service.CLOSED_STATUSES)
+    now = clock.now_iso()
+    with db.transaction() as conn:
+        trips = db.rows(
+            conn,
+            "SELECT t.*, o.verified AS order_verified FROM trips t JOIN orders o ON o.id = t.order_id "
+            f"WHERE t.trip_date GLOB '{unassigned._ISO_DATE_GLOB}' AND t.trip_date < ? AND TRIM(t.driver) != '' "
+            f"AND t.status IN ({live}) AND o.status NOT IN ({closed}) "
+            "ORDER BY t.order_id, t.seq, t.id",
+            (today.isoformat(), *service.LIVE_TRIP_STATUSES, *service.CLOSED_STATUSES),
+        )
+        unverified: dict[int, bool] = {}  # 母單 id → 沒核對就結案（trips 已依母單排好，所以母單照順序處理）
+        for trip in trips:
+            unverified[trip["order_id"]] = not trip["order_verified"]
+            _write_trip(conn, trip, {"status": "completed", "completed_at": now}, now)
+            db.audit(conn, "auto_close", AUTO_CLOSE_ACTOR,
+                     f"車次 #{trip['seq']}（{trip['trip_date']}，司機「{trip['driver']}」）日期已過，自動標為完成"
+                     + (f"｜{UNVERIFIED_NOTE}" if unverified[trip["order_id"]] else ""),
+                     order_id=trip["order_id"], trip_id=trip["id"])
+        for order_id, no_check in unverified.items():
+            _close_order_if_done(conn, order_id, no_check, now)
+    return len(trips)
+
+
+def _close_order_if_done(conn: sqlite3.Connection, order_id: int, unverified: bool, now: str) -> None:
+    """母單的車次都完成了就結案；還有沒完成的，只加版本號並照車次狀態同步（跟司機回報結束一樣）。"""
+    order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+    count = db.one(
+        conn,
+        "SELECT COUNT(*) AS total, COALESCE(SUM(status != 'completed'), 0) AS unfinished FROM trips WHERE order_id = ?",
+        (order_id,),
+    )
+    if order is None or count is None:
+        return
+    if count["unfinished"]:
+        _bump_order(conn, order_id, now)
+        return
+    _write_order(conn, order, {"status": "completed"}, now)
+    db.audit(conn, "order_completed", AUTO_CLOSE_ACTOR,
+             f"全部 {count['total']} 趟車次完成，母單結案（日期已過，自動結案）"
+             + (f"｜{UNVERIFIED_NOTE}" if unverified else ""),
+             order_id=order_id)
 
 
 # ---------------------------------------------------------------- AI 工作處理程式

@@ -1190,7 +1190,8 @@ def capture_1630_snapshot(actor: str = "內勤調度員") -> dict[str, Any]:
     now_str = clock.now_iso()
     bdate = clock.today().isoformat()
     with db.transaction() as conn:
-        rows = db.rows(conn, "SELECT * FROM orders WHERE status != 'archived' ORDER BY id")
+        # 取消的單不是收進來的單（LINE 上取消的單狀態是 cancelled），不算進快照。
+        rows = db.rows(conn, "SELECT * FROM orders WHERE status NOT IN ('archived', 'cancelled') ORDER BY id")
         orders = [_hydrate_order(conn, r, include_audit=False) for r in rows]
         trip_count = sum(len(o["trips"]) for o in orders)
         seq_row = db.one(conn, "SELECT COALESCE(MAX(seq), 0) AS m FROM snapshots WHERE business_date = ?", (bdate,))
@@ -1236,8 +1237,9 @@ def _format_snapshot(conn: sqlite3.Connection, snap: dict[str, Any] | None) -> d
     modified_after = []
     for r in current_rows:
         if r["id"] not in base_map:
-            # 隔天的新單不屬於這一天的收單異動。
-            if r["business_date"] != snap["business_date"]:
+            # 隔天的新單不屬於這一天的收單異動；快照前（或快照後新增又）取消的單也不是「16:30 後新增」。
+            # 快照裡有、之後才取消的單照舊算「16:30 後異動」（版本號有變）。
+            if r["business_date"] != snap["business_date"] or r["status"] == "cancelled":
                 continue
             added_after.append({
                 "id": r["id"],

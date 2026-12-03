@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import ai_draft, ai_jobs, clock, db, drivers, line_ingest, line_relay, line_send, parsers, seed, service, settings, unassigned
+from . import ai_draft, ai_jobs, clock, db, drivers, line_ingest, line_relay, line_send, parsers, scheduler, seed, service, settings, unassigned
 from . import bot_apply  # noqa: F401  import 時註冊 AI 讀單工作的處理程式（ai_jobs.HANDLERS['order']）
 from . import dispatch  # noqa: F401  import 時註冊派車配對工作的處理程式（ai_jobs.HANDLERS['dispatch']）
 
@@ -28,7 +28,7 @@ def demo_mode_enabled() -> bool:
 
 
 def background_enabled() -> bool:
-    """背景執行緒（AI 工作佇列、之後的排程）預設開啟；測試設 TAISONG_BACKGROUND=0 關掉，避免執行緒搶資料庫。"""
+    """背景執行緒（AI 工作佇列、排程）預設開啟；測試設 TAISONG_BACKGROUND=0 關掉，避免執行緒搶資料庫。"""
     value = os.environ.get("TAISONG_BACKGROUND", "1").strip().lower()
     return value not in ("0", "false", "no", "off")
 
@@ -45,11 +45,11 @@ async def lifespan(_: FastAPI):
         line_relay.start_from_env()
         if background_enabled():
             ai_jobs.start()
-            # Task 14：排程執行緒（scheduler.start()）接在這裡，放在 AI 工作佇列之後啟動；
-            # 關閉時要在下面 finally 區塊最先停。
+            scheduler.start()  # 定時提醒、快照、每日總表、自動結案、清理；放在 AI 工作佇列之後啟動
         yield
     finally:
         # 啟動的反過來停；每個 stop 都可以在沒啟動時呼叫。
+        scheduler.stop()
         ai_jobs.stop()
         line_relay.stop()
         ai_draft.stop_local_bonsai()

@@ -617,6 +617,64 @@ def test_change_updates_missing_fields_from_new_result(bot_db, monkeypatch):
     assert after["destination"] == "測試乙倉" and after["missing_fields"] == "取貨日期"
 
 
+CHECK_CHANGE = "【異動】交貨地點改了，之後再通知"  # AI 讀出的新地點不在原文裡 → clean_orders 標「交貨地點請核對」
+CHECK_PLACE = "屏東縣潮州鎮虛構街 7 號"
+
+
+def test_change_that_adds_a_check_flag_pulls_auto_released_order_back(bot_db, monkeypatch):
+    # 自動放行、還沒人核對的單，被【異動】加上「…請核對」：跟新建的單一樣退回待核對，由人看過
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_place=CHECK_PLACE))])
+    [auto] = make_orders(1, auto_verify_if_clean=True, auto_verify_actor="自動放行")
+    assert get_order(auto["id"])["status"] == "ready_dispatch" and get_order(auto["id"])["verified_by"] == "自動放行"
+
+    reply("e-change", CHECK_CHANGE)
+    run_jobs()
+
+    after = get_order(auto["id"])
+    assert after["destination"] == CHECK_PLACE and after["missing_fields"] == "交貨地點請核對"
+    assert after["status"] == "pending_verify" and after["verified"] == 0 and after["verified_by"] == ""
+    assert any("退回待核對" in a["detail"] for a in audits(auto["id"]))
+
+
+def test_change_with_check_flag_keeps_status_of_human_verified_order(bot_db, monkeypatch):
+    # 人已經核對過的單：狀態不動（卡片的「缺資料」標籤會顯示「請核對」）
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_place=CHECK_PLACE))])
+    [order] = make_orders(1)
+    service.verify_order(order["id"], get_order(order["id"])["version"], actor="測試內勤")
+
+    reply("e-change", CHECK_CHANGE)
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["missing_fields"] == "交貨地點請核對"
+    assert after["status"] == "ready_dispatch" and after["verified"] == 1 and after["verified_by"] == "測試內勤"
+
+
+def test_change_with_check_flag_on_dispatched_auto_released_order_stays_dispatched(bot_db, monkeypatch):
+    # 已經派給司機的單不能被退回待核對（司機已經拿到派車訊息）：留在已派欄，標成尚未核對
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_place=CHECK_PLACE))])
+    [order] = make_orders(1, auto_verify_if_clean=True, auto_verify_actor="自動放行")
+    dispatch_to(order["id"], "測試阿明")
+
+    reply("e-change", CHECK_CHANGE)
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["status"] == "changed_notify"
+    assert after["verified"] == 0 and after["dispatched_unverified"] == 1
+
+
+def test_change_without_check_flag_leaves_auto_released_order_alone(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+    [order] = make_orders(1, auto_verify_if_clean=True, auto_verify_actor="自動放行")
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["status"] == "ready_dispatch" and after["verified"] == 1 and after["verified_by"] == "自動放行"
+
+
 def test_change_notifies_when_driver_assigned(bot_db, monkeypatch):
     fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
     [order] = make_orders(1)

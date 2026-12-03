@@ -746,6 +746,25 @@ def update_order_in(conn: sqlite3.Connection, order_id: int, data: dict[str, Any
     db.audit(conn, "order_updated", actor, " ".join(note_parts), order_id=order_id)
 
 
+def withdraw_auto_release_in(conn: sqlite3.Connection, order_id: int, auto_actor: str, actor: str, reason: str) -> bool:
+    """自動放行（核對人是 `auto_actor`）、還沒有真人核對過的單，被機器人改出需要人看的內容：撤回放行，回待核對。
+
+    人工核對過的單（核對人是真人）、已結案或已取消的單不動，回 False。
+    已經有車次派出去的單不能被退回待核對（司機已經拿到派車訊息）：改標 `dispatched_unverified`，
+    留在已派欄、卡片顯示「尚未核對」，規則同 `_sync_order_status_from_trips`。在呼叫端的交易裡做。
+    """
+    row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+    if not row or row["status"] in CLOSED_STATUSES or not row["verified"] or row["verified_by"] != auto_actor:
+        return False
+    changes: dict[str, Any] = {"verified": 0, "verified_by": "", "verified_at": None}
+    if db.one(conn, "SELECT id FROM trips WHERE order_id = ? AND status != 'pending' LIMIT 1", (order_id,)):
+        changes["dispatched_unverified"] = 1
+    db.update(conn, "orders", order_id, changes)
+    _sync_order_status_from_trips(conn, order_id)
+    db.audit(conn, "order_unverified", actor, reason, order_id=order_id)
+    return True
+
+
 def verify_order(
     order_id: int,
     expected_version: int,

@@ -267,6 +267,9 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
             service.update_order_in(conn, order_id, data, BOT_ACTOR)
             ai_stats.sync_original_after_change(conn, order, data)  # 異動是客戶改的，不算 AI 讀錯
             _audit_change(conn, order, data)
+            if needs_check(x.get("missing")):  # 異動加上了「請核對」：自動放行、還沒人核對的單退回待核對（同新建的單）
+                service.withdraw_auto_release_in(
+                    conn, order_id, AUTO_RELEASE_ACTOR, BOT_ACTOR, "異動後有「請核對」的欄位，自動放行撤回，退回待核對")
             done.append(order["order_no"])
             if names := open_trip_drivers(conn, order_id):
                 outgoing.append(Outgoing("notify", f"{order['order_no']} 有異動，已派給 {'、'.join(names)}，記得通知司機"))

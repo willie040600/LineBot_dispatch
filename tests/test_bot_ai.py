@@ -203,6 +203,39 @@ def test_dates_already_picked_still_swaps():
     assert o["delivery_time"] == "10:00"
 
 
+# ---------- 【異動】工作的日期：文字是「原文 + 標題 + 異動內容」 ----------
+
+def change_text(original: str, change: str) -> str:
+    return original + bot_ai.CHANGE_HEADER + change
+
+
+def test_asus_change_job_does_not_revert_the_changed_date():
+    # 華碩原文的標題是 12/4，【異動】改成 12/8 出車：標題規則只管讀原單，不能把異動改回去
+    text = change_text("12/4 材積\n光華資訊 25才 3張", "【異動】改 12/8 出車")
+    o = clean_one(order(customer="光華資訊", pickup_date="2026/12/08"), text, "華碩")
+    assert o["pickup_date"] == "2026/12/08"
+    # 同一則原文當成新單來讀，標題規則照舊
+    o = clean_one(order(customer="光華資訊", pickup_date="2026/12/03"), "12/4 材積\n光華資訊 25才 3張", "華碩")
+    assert o["pickup_date"] == "2026/12/04"
+
+
+def test_change_job_relative_phrase_is_not_reverted():
+    # 「延後一天」沒有寫月/日，AI 算出 12/11：原文的 12/10 不是它該回去的日期
+    text = change_text("客戶：海風貿易 提貨：12/10 09:00 台北市內湖區瑞光路 200 號", "【異動】提貨延後一天")
+    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/11"), text)
+    assert o["pickup_date"] == "2026/12/11"
+
+
+def test_change_job_date_fallback_comes_from_the_change_part():
+    original = "客戶：海風貿易 提貨：12/10 09:00 台北市內湖區瑞光路 200 號"
+    # AI 寫成今天（不在原文也不在異動內容裡）：換成異動內容寫的 12/12，不是原文的 12/10
+    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/03"), change_text(original, "【異動】提貨改 12/12"))
+    assert o["pickup_date"] == "2026/12/12"
+    # 沒被異動的欄位，AI 照原文回原來的日期：不動
+    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/10"), change_text(original, "【異動】提貨改 12/12"))
+    assert o["pickup_date"] == "2026/12/10"
+
+
 # ---------- 時間欄只收時間 ----------
 
 def test_time_field_rejects_dates():

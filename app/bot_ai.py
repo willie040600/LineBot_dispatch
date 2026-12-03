@@ -93,6 +93,14 @@ DELIVERY_WORDS = "交貨|到貨|送貨|送達|配送時間|配送"
 WEEKDAY_WORD = re.compile(r"(?:週|周|星期|禮拜)([一二三四五六日天])")
 WEEKDAY_WINDOW_DAYS = 14  # 「週五」這類的日子，算在今天起兩週內
 AI_DATE = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")
+# 【異動】工作的文字 = 第一張原單的原文 + 這個標題 + 異動訊息（同舊機器人 程式碼.js:455）；bot_router、bot_apply 組文字時用
+CHANGE_HEADER = "\n\n【異動內容，以這裡為準】\n"
+
+
+def split_change(text):
+    """【異動】工作的文字是「原文 + 標題 + 異動內容」：回傳 (原文, 異動內容)；一般的單回傳 (text, None)。"""
+    original, found, change = text.partition(CHANGE_HEADER)
+    return (original, change) if found else (text, None)
 
 
 def in_text(value, text):
@@ -184,10 +192,16 @@ def fix_dates_from_text(o, text, today):
     取貨日：關鍵字（提貨、取貨）旁邊的日期，沒有就用原文第一個日期。
     交貨日：關鍵字（交貨、到貨、送貨、送達、配送）旁邊的日期，沒有的話原文只有一個日期才用它，否則不猜。
     """
-    dates = explicit_dates(text, today)
+    # 【異動】工作的文字是「原文 + 標題 + 異動內容」：AI 的日期寫了原文或異動內容裡任何一個日期都算有出處，
+    # 但要換掉它時只能拿異動內容的日期（原文的日期是改之前的）；異動內容沒寫月/日（例如「延後一天」）就不動，
+    # 那是 AI 自己算的，這裡驗不了，改回原文的日期等於把異動吃掉
+    _, change = split_change(text)
+    source = text if change is None else change
+    dates = explicit_dates(source, today)
     if not dates:
         return
-    written = {day for day, _, _ in dates}
+    written = {day for day, _, _ in explicit_dates(text, today)}
+    source_days = {day for day, _, _ in dates}
     for key, words in (("pickup_date", PICKUP_WORDS), ("delivery_date", DELIVERY_WORDS)):
         value = o[key]
         if not isinstance(value, str) or not value.strip():
@@ -199,8 +213,8 @@ def fix_dates_from_text(o, text, today):
             ai_day = None
         if ai_day and (ai_day in written or justified_by_words(ai_day, text, today)):
             continue
-        day = date_near_keyword(words, dates, text)
-        if day is None and (key == "pickup_date" or len(written) == 1):
+        day = date_near_keyword(words, dates, source)
+        if day is None and (key == "pickup_date" or len(source_days) == 1):
             day = dates[0][0]
         if day:
             o[key] = f"{day:%Y/%m/%d}"
@@ -233,7 +247,8 @@ def clean_orders(result, text, role, today=None):
     # 小模型就算提示詞寫了還是會犯的錯，在這裡用固定規則修掉
     # today 只有華碩標題日期用得到；沒傳（None）就跳過那一條。這裡改的是 AI 讀出的日期，
     # 之後 bot_apply.fix_asus_date 才會依「華碩日期順延」設定往後挪，順序不能反
-    heading_date = asus_heading_date(text, today) if role == "華碩" and today else ""
+    # 【異動】工作（文字帶 CHANGE_HEADER）不套標題規則：第一行仍是原單的標題，異動若改了日期不能被改回去
+    heading_date = asus_heading_date(text, today) if role == "華碩" and today and split_change(text)[1] is None else ""
     for o in result.get("orders", []):
         if role == "華碩" and not o["delivery_place"]:  # 華碩材積彙總只有出車日，沒有交貨日
             o["delivery_date"] = o["delivery_time"] = ""

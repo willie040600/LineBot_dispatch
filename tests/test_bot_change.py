@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from app import ai_draft, ai_jobs, ai_stats, bot_apply, db, dispatch, line_ingest, service
+from app import ai_draft, ai_jobs, ai_stats, bot_apply, clock, db, dispatch, line_ingest, service
 from conftest import GROUP, USER, fake_ai, set_role, set_setting, text_event
 
 ORIGINAL_MSG = "客戶：測試光電\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n貨量：4 件／9,495 KG"
@@ -197,6 +197,18 @@ def test_cancel_only_completed_orders_changes_nothing(bot_db):
     assert get_order(done["id"])["status"] == "completed"
     assert outbox() == []  # 什麼都沒取消 → 不回「已取消」
     assert done["order_no"] in event_row("e-cancel")["note"]
+
+
+def test_asus_change_that_moves_the_date_is_applied(isolated_db, monkeypatch):
+    """華碩原單的標題是 12/4；【異動】改成 12/8 出車，結果就是 12/8（標題規則不能把它改回 12/4）。"""
+    set_role(GROUP, "華碩")
+    set_setting("華碩日期順延", "否")
+    fake_ai(monkeypatch, [ai_result(ai_order(pickup_date="2026/12/08"))])
+    [order] = make_orders(1, role="華碩", ship_date="2026-12-04", source_text="12/4 材積\n測試經銷甲 12才 3張")
+    with clock.at("2026-12-03T09:00:00"):
+        reply("e-change", "【異動】改 12/8 出車")
+        run_jobs()
+    assert get_order(order["id"])["ship_date"] == "2026-12-08"
 
 
 def test_asus_group_change_no_reply(isolated_db, monkeypatch):

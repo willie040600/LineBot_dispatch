@@ -11,7 +11,7 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from . import ai_jobs, ai_stats, bot_ai, bot_router, clock, db, line_format, service, settings
+from . import ai_jobs, ai_stats, bot_ai, clock, db, line_format, service, settings
 from .line_send import Outgoing
 
 BOT_ACTOR = "LINE 機器人"
@@ -304,7 +304,7 @@ def _handle_waiting_change_job(job: dict[str, Any]) -> list[Outgoing]:
         quoted = event["quoted_message_id"] if event else ""
         orders = orders_by_source(conn, quoted)
     if not cancel and orders:
-        text = orders[0]["source_text"] + bot_router.CHANGE_HEADER + job["text"]
+        text = orders[0]["source_text"] + bot_ai.CHANGE_HEADER + job["text"]
         return _apply_change(job, [int(o["id"]) for o in orders], text, waiting=True)
 
     with db.transaction() as conn:

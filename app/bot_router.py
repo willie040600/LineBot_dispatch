@@ -47,8 +47,6 @@ ORDER_REPLY = "✅ 收到叫車訊息，建單中"
 _DRIVER_LINE_RE = re.compile(r"^\s*@", re.M)  # 只算行首的 @（行中間的「盤貨給 @杰宏」不算司機）
 # 決定的種類 → 要排的 AI 工作種類（ai_jobs.JOB_TYPES）
 _JOB_TYPES = {"order_ai": "order", "dispatch_ai": "dispatch"}
-# 【異動】工作的文字 = 第一張原單的原文 + 這個標題 + 異動訊息（同舊機器人 程式碼.js:455）
-CHANGE_HEADER = "\n\n【異動內容，以這裡為準】\n"
 
 
 @dataclass
@@ -174,7 +172,7 @@ def _execute_change(conn: sqlite3.Connection, n: dict[str, Any], kind: str) -> t
     job_id = ai_jobs.enqueue(
         conn, event_id=n["event_id"], type="change", group_role=role,
         message_id=n["message_id"], user_id=n["user_id"],
-        text=orders[0]["source_text"] + CHANGE_HEADER + n["raw_text"],
+        text=orders[0]["source_text"] + bot_ai.CHANGE_HEADER + n["raw_text"],  # 原文 + 標題 + 異動內容
         order_ids=",".join(str(o["id"]) for o in orders),
     )
     if job_id is None:

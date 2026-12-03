@@ -311,6 +311,45 @@ def test_place_unmatched_is_flagged():
     assert o["missing"] == ["交貨日期", "取貨地點請核對", "交貨地點請核對"]
 
 
+def test_match_never_cuts_a_word_in_the_middle():
+    # AI 把「台北市」寫成「新北市」：第一個字錯。以前較短的「北市汐止區…」分數更高，會丟掉縣市
+    text = "客戶：測試光電\n取貨：台北市汐止區大同路二段 10 號"
+    ai = {"orders": [order(customer="測試光學", pickup_place="新北市汐止區大同路二段 10 號")]}
+    o = bot_ai.clean_orders(ai, text, "專車")["orders"][0]
+    assert o["pickup_place"] == "台北市汐止區大同路二段 10 號"
+    assert o["customer"] == "測試光電"  # 「測試光學」不會變成被切掉一半的「測試光」
+    assert o["missing"] == []
+    # 切點要在標點、空白、欄位標籤旁邊：沒有分隔的「取貨台北市…」也找得到完整的地點
+    assert bot_ai.closest_in_text("新北市汐止區大同路二段10號", "取貨台北市汐止區大同路二段10號") == "台北市汐止區大同路二段10號"
+
+
+def test_match_tie_between_different_places_is_flagged_not_guessed():
+    # 兩個地點一樣像（差在「一路」「二路」），AI 寫「三路」：猜不出是哪個，保留 AI 的值並請人核對
+    text = "12/5 取貨：桃園市工業區一路 3 號\n12/6 取貨：桃園市工業區二路 3 號"
+    ai = {"orders": [order(pickup_place="桃園市工業區三路3號")]}
+    o = bot_ai.clean_orders(ai, text, "專車")["orders"][0]
+    assert o["pickup_place"] == "桃園市工業區三路3號" and o["missing"] == ["取貨地點請核對"]
+    assert bot_ai.closest_in_text("桃園市工業區三路3號", text) is None
+    # 分數有明顯差距（差 0.05 以上）就取最像的那個
+    assert bot_ai.closest_in_text("桃園市工業區二路3號", text) == "桃園市工業區二路 3 號"
+    # 同樣的地點寫了兩次（兩趟同一個取貨地點）不算猜：內容一樣，取哪個都一樣
+    text = "12/5 取貨：蘆竹區範例路100號 交貨：竹北市虛構路8號\n12/6 取貨：蘆竹區範例路100號 交貨：竹南鎮樣板街7號"
+    assert bot_ai.closest_in_text("蘆竹區範例街100號", text) == "蘆竹區範例路100號"
+
+
+def test_match_in_change_job_searches_the_change_part_first():
+    original = "客戶：測試光電 提貨：桃園市文化一路 3 號"
+    # 異動內容改成 5 號：AI 寫「4 號」，原文的 3 號和異動的 5 號一樣像，要以異動內容為準，不能平手
+    text = original + bot_ai.CHANGE_HEADER + "【異動】提貨改到 桃園市文化一路 5 號"
+    assert bot_ai.closest_in_text("桃園市文化一路4號", text) == "桃園市文化一路 5 號"
+    # 異動內容裡沒有夠像的，才找原文
+    text = original + bot_ai.CHANGE_HEADER + "【異動】交貨時間改 15:00前"
+    assert bot_ai.closest_in_text("桃園市文化一路4號", text) == "桃園市文化一路 3 號"
+    # 異動內容裡有夠像的、但分不出是哪個：不退回去找原文，直接算分不出（None）
+    text = original + bot_ai.CHANGE_HEADER + "【異動】提貨 桃園市文化一路 5 號 或 桃園市文化二路 5 號"
+    assert bot_ai.closest_in_text("桃園市文化三路4號", text) is None
+
+
 def test_customer_restored_from_text():
     text = "客戶：星辰光電科技股份有限公司\n提貨：12/05 09:00 桃園市龜山區文化一路 100 號"
     ai = {"orders": [order(customer="星辰先電科技股份有限公司")]}  # 「光」寫成「先」

@@ -83,6 +83,10 @@ ASUS_HEADING = re.compile(r"^\s*(\d{1,2})[/／.](\d{1,2})")
 FROM_TEXT_FIELDS = (("customer", "客戶名稱"), ("pickup_place", "取貨地點"), ("delivery_place", "交貨地點"))
 MATCH_MIN_RATIO = 0.75
 MATCH_LEN_SLACK = 2  # 候選子字串的長度：AI 那一段的長度 ±2
+MATCH_MIN_MARGIN = 0.05  # 最像的要比「另一個地方」的次像者高出這麼多，否則算分不出來，不亂換
+MATCH_LABEL = "取貨|提貨|交貨|到貨|送貨|送達|配送|客戶"
+MATCH_LABEL_END = re.compile(r"(?:" + MATCH_LABEL + r")(?:地點|地址|名稱|日期|時間)?$")  # 欄位標籤剛好在這裡結束
+MATCH_LABEL_START = re.compile(MATCH_LABEL)  # 欄位標籤從這裡開始
 CHECK_SUFFIX = "請核對"  # missing 裡「取貨地點請核對」這類提醒的結尾；有這種提醒的單不自動放行（bot_apply.needs_check）
 # 日期從原文取（每個群組都一樣）：原文寫明的「月/日」；前後不能黏著數字或另一個斜線（年份、小數、分數）。
 # 用小數點寫的（12.5）後面接貨量單位或「前、後、點、時」的是貨量或時間（5.2 才、10.30 前），不是日期
@@ -109,34 +113,85 @@ def in_text(value, text):
     return v in flat or v.lstrip("0") in flat
 
 
-def closest_in_text(value, text):
-    """原文裡最像 value 的一段（保留原文的空白和寫法，前後空白去掉）；沒有像到 MATCH_MIN_RATIO 的回 None。
+def _kind(ch):
+    """字的種類：中文、英數；其他（空白、標點、符號）算沒有種類，隨處可以切。"""
+    if "一" <= ch <= "鿿":
+        return "c"
+    return "a" if ch.isascii() and ch.isalnum() else ""
 
-    比對時空白（半形、全形）都拿掉；候選是原文「每一行」裡長度在 len(value)±2 的子字串，用 difflib 算相似度。
-    例如 AI 把「桃園市龜山區文化一路 100 號」寫成「桃園市龜區文化一路100號」，就找回原文那一段。
+
+def _cut_ok(line, p, *, start):
+    """原行第 p 個字前面這個切點，能不能當候選的起點（start=True）或終點：
+    不能把連續的中文（或連續的英數）從中間切開，除非剛好切在欄位標籤旁邊（取貨、交貨、客戶…）。"""
+    if p <= 0 or p >= len(line):
+        return True
+    before, after = _kind(line[p - 1]), _kind(line[p])
+    if not before or before != after:
+        return True
+    if before == "a":
+        return False
+    return bool(MATCH_LABEL_END.search(line[max(0, p - 8):p])) if start else bool(MATCH_LABEL_START.match(line, p))
+
+
+def _match_in_text(v, text):
+    """在一段文字裡找最像 v（已去掉空白）的一段：回傳 ("found", 原文寫法)、("ambiguous", None) 或 ("none", None)。
+
+    候選是原文每一行裡長度在 len(v)±2 的子字串，用 difflib 算相似度，至少 MATCH_MIN_RATIO 才算；
+    切點只能在標點、空白、欄位標籤旁邊（不會切出「北市汐止區…」「測試光」這種被砍掉一截的）。
+    最像的那個要比「另一個地方、內容不同」的次像者高出 MATCH_MIN_MARGIN，否則算分不出來（ambiguous）。
+    同一個地方重疊的候選、內容一樣（或只差幾個字，一個包含另一個）的重複（兩趟同一個地點）都不算次像者。
     """
-    v = value.replace(" ", "").replace("　", "")
-    if not v:
-        return None
     matcher = difflib.SequenceMatcher(None)
     matcher.set_seq2(v)  # seq2 的索引會快取：只設一次，下面逐個換 seq1
-    best_ratio, best = 0.0, None
     sizes = range(max(1, len(v) - MATCH_LEN_SLACK), len(v) + MATCH_LEN_SLACK + 1)
-    for line in text.splitlines():
+    found = []  # (相似度, 長度, 第幾行, 原行起, 原行迄, 去空白的內容)
+    for line_no, line in enumerate(text.splitlines()):
         # 拿掉空白後的每個字，記下它在原行的位置；比對完才能換回原文的寫法（含空白）
         positions = [i for i, ch in enumerate(line) if ch not in " 　"]
         flat = "".join(line[i] for i in positions)
         for size in sizes:
             for start in range(len(flat) - size + 1):
-                matcher.set_seq1(flat[start:start + size])
-                bar = max(best_ratio, MATCH_MIN_RATIO)
-                if matcher.real_quick_ratio() < bar or matcher.quick_ratio() < bar:
+                first, last = positions[start], positions[start + size - 1] + 1
+                if not (_cut_ok(line, first, start=True) and _cut_ok(line, last, start=False)):
+                    continue
+                piece = flat[start:start + size]
+                matcher.set_seq1(piece)
+                if matcher.real_quick_ratio() < MATCH_MIN_RATIO or matcher.quick_ratio() < MATCH_MIN_RATIO:
                     continue  # 連相似度的上限都不到，不用算精確值
                 ratio = matcher.ratio()
-                if ratio >= MATCH_MIN_RATIO and ratio > best_ratio:
-                    best_ratio = ratio
-                    best = line[positions[start]:positions[start + size - 1] + 1].strip()
-    return best
+                if ratio >= MATCH_MIN_RATIO:
+                    found.append((ratio, size, line_no, first, last, piece))
+    if not found:
+        return "none", None
+    best = max(found, key=lambda c: (c[0], c[1]))  # 分數高的優先，同分取長的
+    rivals = [
+        c for c in found
+        if c[5] not in best[5] and best[5] not in c[5]  # 內容一樣、或只是多帶/少帶幾個字的，是同一個地點
+        and not (c[2] == best[2] and c[3] < best[4] and best[3] < c[4])  # 和最像的那段重疊的，也是同一個地方
+    ]
+    if rivals and best[0] - max(c[0] for c in rivals) < MATCH_MIN_MARGIN - 1e-9:
+        return "ambiguous", None
+    line = text.splitlines()[best[2]]
+    return "found", line[best[3]:best[4]].strip()
+
+
+def closest_in_text(value, text):
+    """原文裡最像 value 的一段（保留原文的空白和寫法，前後空白去掉）；沒有夠像的、或分不出是哪一個就回 None。
+
+    比對時空白（半形、全形）都拿掉，規則見 `_match_in_text`。
+    例如 AI 把「桃園市龜山區文化一路 100 號」寫成「桃園市龜區文化一路100號」，就找回原文那一段。
+    【異動】工作的文字是「原文 + 標題 + 異動內容」：先找異動內容，那裡有夠像的候選（就算分不出）就以那裡為準，
+    沒有才找原文。
+    """
+    v = value.replace(" ", "").replace("　", "")
+    if not v:
+        return None
+    original, change = split_change(text)
+    for part in (original,) if change is None else (change, original):
+        status, found = _match_in_text(v, part)
+        if status != "none":
+            return found
+    return None
 
 
 def asus_heading_date(text, today):

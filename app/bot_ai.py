@@ -71,8 +71,9 @@ ALREADY_PICKED = ("貨已在碼頭", "貨已取")
 
 URGENT_WORDS = re.compile("急|今日臨時趟|今天要")
 PERIOD = "上午|下午|中午|早上|晚上|傍晚"
-# 時間欄的值要像時間：「9:00」「9：00」「9點」（「HH:MM」和時段字另外判斷）
-TIME_LIKE = re.compile(r"\d{1,2}\s*[:：點]")
+# 時間欄不收日期：像「12/4」「12.4」「明天」「週五」這種日期、日子的字，後面又沒有時間部分（HH:MM、時段字、「9點」），就不是時間
+DATE_LIKE = re.compile(r"\d{1,2}\s*[/／.\-]\s*\d{1,2}|今天|今日|明天|明日|後天|(?:週|周|星期|禮拜)[一二三四五六日天]")
+TIME_PART = re.compile(r"\d{1,2}\s*[:：點]")
 # 華碩材積彙總的標題：第一個非空白行開頭是「月/日」，例如「12/4 材積」
 ASUS_HEADING = re.compile(r"^\s*(\d{1,2})[/／.](\d{1,2})")
 # 客戶、地點要從原文取：AI 寫的值不在原文裡時，換成原文裡最像的一段（相似度至少 0.75），找不到就保留並請人核對
@@ -134,8 +135,9 @@ def fix_time(value, text):
         return value
     m = re.search(r"\d{1,2}:\d{2}", value)
     w = re.search(PERIOD, value)
-    # 時間欄只收時間：「12/4」「明天」是日期，就算原文有這幾個字也不是時間（「貨已在碼頭」是提示詞規定要抄進取貨時間的字）
-    if not (m or w or TIME_LIKE.search(value) or any(p in value for p in ALREADY_PICKED)):
+    # 時間欄不收日期：「12/4」「明天」就算原文有這幾個字也不是時間。只擋像日期的值；
+    # 「下班前」「盡快」這類不是時刻、但原文有寫的話帶有意思，照舊往下走（原文有就保留）
+    if not (m or w or TIME_PART.search(value)) and DATE_LIKE.search(value):
         return ""
     if w and not m:  # 「上午」這類：一律回原文抄整句，例如「盡量上午到貨」
         found = re.search(r"(盡量)?" + w.group(0) + r"(到貨|送達|送到|前)?", text)

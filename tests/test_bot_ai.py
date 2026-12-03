@@ -128,6 +128,21 @@ def test_time_field_rejects_dates():
     assert bot_ai.fix_time("貨已在碼頭", "貨已在碼頭\n配送 12/06 10:00") == "貨已在碼頭"
 
 
+def test_time_field_keeps_wording_that_is_in_text():
+    # 只擋「像日期」的值；「下班前」「盡快」這類不是時刻、但原文真的有寫的話，帶有意思，照舊保留
+    assert bot_ai.fix_time("下班前", "交貨：12/05 下班前 新竹") == "下班前"
+    assert bot_ai.fix_time("盡快", "提貨：盡快 桃園") == "盡快"
+    assert bot_ai.fix_time("10點前", "交貨 10點前") == "10點前"
+    # 原文沒寫的字還是 AI 編的
+    assert bot_ai.fix_time("盡快", "提貨 12/05 桃園") == ""
+    # 像日期的值：各種寫法、日子的字，都不是時間
+    for value in ("12/4", "12／4", "12.4", "12-4", "今天", "明天", "後天", "大後天", "週五", "星期三"):
+        assert bot_ai.fix_time(value, f"提貨 {value} 桃園 10:00") == "", value
+    # 日期後面接了時間：有時間部分，照舊（原文有寫就保留）
+    assert bot_ai.fix_time("明天 9:00", "明天 9:00 提貨") == "明天 9:00"
+    assert bot_ai.fix_time("12/4 9:00", "12/4 9:00 提貨") == "12/4 9:00"
+
+
 # ---------- 地點與客戶名稱從原文取 ----------
 
 PLACE_TEXT = "12/4 材積\n光華資訊 新竹市東區光復路 50 號 25 才\n宏遠電腦 台中市西屯區工業區一路 3 號 18 才"

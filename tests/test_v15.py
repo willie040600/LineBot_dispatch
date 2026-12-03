@@ -299,7 +299,11 @@ def test_red_cancel_ack_records_release_but_never_dispatches_standby(client):
 
 
 def test_v15_local_ai_toggle_endpoints_handle_missing_assets_cleanly(client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    monkeypatch.setenv("LINE_BENCH_ASSETS", str(tmp_path / "missing_assets"))
+    # 這台電腦可能真的裝了 Bonsai：把三個路徑都指到不存在的位置，測試才不受本機環境影響
+    missing = tmp_path / "missing_assets"
+    monkeypatch.setenv("BONSAI_SERVER_EXE", str(missing / "llama-server.exe"))
+    monkeypatch.setenv("BONSAI_MODEL", str(missing / "Bonsai-27B-Q1_0.gguf"))
+    monkeypatch.setenv("BONSAI_MMPROJ", str(missing / "Bonsai-27B-mmproj-Q8_0.gguf"))
     assert ai_draft.bonsai_assets_available() is False
 
     r_start = client.post("/api/ai/start")
@@ -309,3 +313,21 @@ def test_v15_local_ai_toggle_endpoints_handle_missing_assets_cleanly(client: Tes
     r_stop = client.post("/api/ai/stop")
     assert r_stop.status_code == 200
     assert r_stop.json()["stopped"] is False
+
+
+def test_bonsai_asset_paths_follow_env_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    exe, model, mmproj = tmp_path / "srv.exe", tmp_path / "m.gguf", tmp_path / "p.gguf"
+    monkeypatch.setenv("BONSAI_SERVER_EXE", str(exe))
+    monkeypatch.setenv("BONSAI_MODEL", str(model))
+    monkeypatch.setenv("BONSAI_MMPROJ", str(mmproj))
+    script, binary, model_path, mmproj_path = ai_draft._bonsai_asset_paths()
+    assert (binary, model_path, mmproj_path) == (exe, model, mmproj)
+    assert script.name in ("start_bonsai.bat", "start_bonsai.sh")
+
+    # 沒設環境變數就用專案資料夾底下的預設位置
+    for name in ("BONSAI_SERVER_EXE", "BONSAI_MODEL", "BONSAI_MMPROJ"):
+        monkeypatch.delenv(name)
+    _, binary, model_path, mmproj_path = ai_draft._bonsai_asset_paths()
+    assert binary.parent == ai_draft._PROJECT_ROOT / "engines" / "llama.cpp"
+    assert model_path == ai_draft._PROJECT_ROOT / "models" / "bonsai-27b" / "Bonsai-27B-Q1_0.gguf"
+    assert mmproj_path == ai_draft._PROJECT_ROOT / "models" / "bonsai-27b" / "Bonsai-27B-mmproj-Q8_0.gguf"

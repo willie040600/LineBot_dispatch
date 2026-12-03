@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -20,7 +21,6 @@ from . import db, guardrails, parsers
 DEFAULT_BONSAI_URL = "http://127.0.0.1:8088"
 BONSAI_MODEL_LABEL = "1-bit Bonsai 27B (本機)"
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_DEFAULT_ASSETS_DIR = Path.home() / "line_bench"
 
 _proc_lock = threading.Lock()
 _managed_proc: subprocess.Popen[bytes] | None = None
@@ -41,11 +41,24 @@ def bonsai_base_url() -> str:
 
 
 def _bonsai_asset_paths() -> tuple[Path, Path, Path, Path]:
-    assets = Path(os.environ.get("LINE_BENCH_ASSETS") or _DEFAULT_ASSETS_DIR)
-    script = _PROJECT_ROOT / "start_bonsai.sh"
-    binary = assets / "engines/prism/llama-prism-b12232-f702476/llama-server"
-    model = assets / "models/bonsai-27b/Bonsai-27B-Q1_0.gguf"
-    mmproj = assets / "models/bonsai-27b/Bonsai-27B-mmproj-Q8_0.gguf"
+    """(啟動腳本, llama-server, 主模型, mmproj)。
+
+    三個檔案的路徑可用環境變數 BONSAI_SERVER_EXE / BONSAI_MODEL / BONSAI_MMPROJ 覆蓋，
+    沒設就用專案資料夾底下的預設位置（與 start_bonsai.bat 的預設一致）。
+    """
+    on_windows = sys.platform == "win32"
+    script = _PROJECT_ROOT / ("start_bonsai.bat" if on_windows else "start_bonsai.sh")
+    binary = Path(
+        os.environ.get("BONSAI_SERVER_EXE")
+        or _PROJECT_ROOT / "engines" / "llama.cpp" / ("llama-server.exe" if on_windows else "llama-server")
+    )
+    model = Path(
+        os.environ.get("BONSAI_MODEL") or _PROJECT_ROOT / "models" / "bonsai-27b" / "Bonsai-27B-Q1_0.gguf"
+    )
+    mmproj = Path(
+        os.environ.get("BONSAI_MMPROJ")
+        or _PROJECT_ROOT / "models" / "bonsai-27b" / "Bonsai-27B-mmproj-Q8_0.gguf"
+    )
     return script, binary, model, mmproj
 
 
@@ -104,7 +117,7 @@ def start_local_bonsai(timeout: float = 60.0) -> dict[str, Any]:
         if not bonsai_assets_available():
             raise db.AppError("這台電腦未安裝本機 AI 模型檔，可繼續使用文字／Excel 規則解析與手動建單。")
 
-        script = _PROJECT_ROOT / "start_bonsai.sh"
+        script, binary, model, mmproj = _bonsai_asset_paths()
         parsed = urlparse(bonsai_base_url())
         port = str(parsed.port or 8088)
         log_path = db.db_path().parent / "bonsai_server.log"
@@ -117,15 +130,31 @@ def start_local_bonsai(timeout: float = 60.0) -> dict[str, Any]:
                 except Exception:
                     pass
             _managed_log = log_path.open("ab")
-            env = {**os.environ, "BONSAI_PORT": port}
+            # 把解析好的路徑一併交給腳本，確保「檢查檔案在不在」和「實際啟動」用的是同一組路徑。
+            env = {
+                **os.environ,
+                "BONSAI_PORT": port,
+                "BONSAI_SERVER_EXE": str(binary),
+                "BONSAI_MODEL": str(model),
+                "BONSAI_MMPROJ": str(mmproj),
+            }
+            if sys.platform == "win32":
+                # 用完整路徑呼叫 .bat：若環境設了 NoDefaultCurrentDirectoryInExePath，cmd 不會在目前資料夾找檔案。
+                command = ["cmd", "/c", str(script)]
+                launch: dict[str, Any] = {
+                    "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
+                }
+            else:
+                command = ["bash", str(script)]
+                launch = {"start_new_session": True}
             _managed_proc = subprocess.Popen(
-                ["bash", str(script)],
+                command,
                 cwd=str(_PROJECT_ROOT),
                 env=env,
                 stdout=_managed_log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                start_new_session=True,
+                **launch,
             )
 
         deadline = time.monotonic() + timeout
@@ -148,18 +177,31 @@ def stop_local_bonsai_unlocked() -> dict[str, Any]:
     stopped = False
     if proc is not None and proc.poll() is None:
         stopped = True
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+        if sys.platform == "win32":
+            # /T 連 cmd 底下的 llama-server 一起結束，/F 強制結束，才會立即釋放顯存。
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+                except ProcessLookupError:
+                    pass
     if _managed_log is not None:
         try:
             _managed_log.close()

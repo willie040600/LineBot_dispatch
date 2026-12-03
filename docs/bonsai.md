@@ -1,0 +1,87 @@
+# 本機 AI：Bonsai 27B（llama.cpp）驗證紀錄
+
+驗證日期：2026-12-03。結論：**Bonsai 27B 1-bit 模型可以在這台電腦（Windows 11、RTX 5070 Ti Laptop 12 GB、驅動 595.97）用 PrismML 分支的 llama.cpp `llama-server` 跑起來**，文字與圖片都能依 JSON schema 回傳可解析的 JSON。
+
+## 1. 檔案與來源
+
+| 項目 | 內容 |
+|---|---|
+| 模型來源頁 | https://huggingface.co/prism-ml/Bonsai-27B-gguf（模型卡說明需要 PrismML 的 llama.cpp 分支才認得 `Q1_0_g128` 與混合注意力） |
+| 主模型 | `models/bonsai-27b/Bonsai-27B-Q1_0.gguf`，3,803,452,480 bytes<br>SHA-256 `17ef842e47450caeb8eaa3ebfbbab5d2f2278b62b79be107985fb69a2f819aa0` |
+| 影像投影模型 | `models/bonsai-27b/Bonsai-27B-mmproj-Q8_0.gguf`，629,246,880 bytes<br>SHA-256 `eb561d41a7bbeb0fcf04883c8af11078ef6cae0a66862a0b68443cfca495269d` |
+| llama.cpp 來源 | PrismML 分支發行版 `prism-b12232-f702476`：https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b12232-f702476（和原看板 Linux 版 `start_bonsai.sh` 同一個版本） |
+| llama.cpp 壓縮檔 | `llama-prism-b12232-f702476-bin-win-cuda-13.3-x64.zip`（218,615,991 bytes）<br>SHA-256 `20601cbf586ca4383b6c0cd9fc8020d24a45b5240da37b445bd01cf4676c5a6c` |
+| CUDA 執行階段 | `cudart-llama-bin-win-cuda-13.3-x64.zip`（390,970,417 bytes）<br>SHA-256 `1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b854808d03e` |
+| 解壓位置 | 兩個壓縮檔都解到 `engines/llama.cpp/`（cudart 的 DLL 要和 `llama-server.exe` 放同一層） |
+| 版本輸出 | `llama-server.exe --version` → `version: 0.7.0-dev (build 12232, commit f70247610)`，MSVC 19.44 / Windows AMD64 |
+
+`models/` 和 `engines/` 都在 `.gitignore`，不進 git。換電腦時照上表重新下載、解壓、核對 SHA-256 即可。
+
+沒有另外測試官方（非 PrismML）llama.cpp 能不能讀 `Q1_0`；模型卡已說明需要 PrismML 分支，所以直接用它。
+
+## 2. 啟動
+
+```bat
+start_bonsai.bat
+```
+
+- 預設路徑以 `start_bonsai.bat` 所在資料夾為準；可用環境變數覆蓋：`BONSAI_SERVER_EXE`、`BONSAI_MODEL`、`BONSAI_MMPROJ`、`BONSAI_PORT`（預設 8088）。
+- 實際執行的指令（路徑會被展開成完整路徑）：
+
+```text
+engines\llama.cpp\llama-server.exe --model models\bonsai-27b\Bonsai-27B-Q1_0.gguf --mmproj models\bonsai-27b\Bonsai-27B-mmproj-Q8_0.gguf --host 127.0.0.1 --port 8088 --alias bonsai-27b --ctx-size 4096 --parallel 1 --n-gpu-layers all --no-context-shift --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --image-max-tokens 1024 --ubatch-size 512 --jinja --reasoning off --no-webui
+```
+
+- 和舊 `start_bonsai.sh` 的差別：拿掉 `--device Vulkan0`（CUDA 版不需要）、拿掉 `--no-mmproj-offload`（舊機器只有 6 GB 顯存才需要，這台 12 GB 不需要），並**新增 `--reasoning off`**（見下）。
+- 啟動成功時 log 會出現 `server_on_li: listening on http://127.0.0.1:8088`（這個版本不是寫 `server is listening`），`GET /health` 回 `{"status":"ok"}`。
+- `.bat` 是純 ASCII：繁體中文 Windows 的 cmd 會把 UTF-8 中文字拆壞，導致指令被切錯。要加訊息請用英文。
+- 用程式啟動時必須用 `.bat` 的完整路徑呼叫（`cmd /c C:\...\start_bonsai.bat`）：這台電腦設了環境變數 `NoDefaultCurrentDirectoryInExePath=1`，`cmd /c start_bonsai.bat` 不會在目前資料夾找檔案，會直接報「不是內部或外部命令」。`app/ai_draft.py` 已照這個寫法。
+
+### 一定要關閉思考模式（`--reasoning off`）
+
+Bonsai 的聊天模板預設開啟「思考」。實測沒關的時候，`max_tokens=768` 全部被 `reasoning_content` 吃光（約 12 秒），`content` 是空字串，JSON 解析必然失敗（`json_schema` 也一樣，沒有擋住）。解法有兩個：
+
+1. 伺服器加 `--reasoning off`（`start_bonsai.bat` 已加）。
+2. 或每次請求帶 `"chat_template_kwargs": {"enable_thinking": false}`（`tools/bonsai_smoke.py --no-think` 就是用這個）。
+
+之後任何呼叫這個伺服器的程式，只要是用 `start_bonsai.bat` 啟動的，不必另外處理；若用別的方式啟動伺服器，要用第 2 種。
+
+## 3. `response_format` 寫法（兩種都可用）
+
+文字與圖片都測過，兩種寫法都回傳通過 schema 的合法 JSON：
+
+```python
+# 建議用這個（OpenAI 標準寫法）
+{"type": "json_schema", "json_schema": {"name": "orders", "schema": ORDER_SCHEMA}}
+
+# 也可用（llama.cpp 擴充寫法）
+{"type": "json_object", "schema": ORDER_SCHEMA}
+```
+
+`ORDER_SCHEMA` 內容和機器人 `worker.py` 的一樣（`orders` 陣列，每筆有 `customer`、`pickup_date`、`pickup_time`、`pickup_place`、`delivery_date`、`delivery_time`、`delivery_place`、`quantity`、`notes`、`urgent`、`missing`），目前定義在 `tools/bonsai_smoke.py`。不帶 `response_format` 時，模型會自己發明欄位名稱（例如 `company`、`pickup.date`），所以正式呼叫一律要帶 schema。
+
+## 4. 實測數字
+
+測試方式：`tools/bonsai_smoke.py`，`temperature=0`、`max_tokens=768`、`cache_prompt=false`（不重用 prompt 快取，量的是「每次都是新訊息」的耗時），連跑多次。
+
+| 項目 | 結果 |
+|---|---|
+| 讀一則文字 | **約 3.5 ~ 3.9 秒**（prompt 209 tokens 約 0.3 ~ 0.45 秒 + 生成 176 tokens 約 3.0 ~ 3.4 秒，約 51 ~ 58 tok/s） |
+| 讀一張圖 | **約 3.9 ~ 4.1 秒**（prompt 488 tokens 約 0.7 ~ 0.9 秒 + 生成 176 tokens 約 3.0 ~ 3.1 秒；第一次冷啟動那次 4.7 秒） |
+| 顯示記憶體 | 沒開 llama-server 時整張卡 2.27 ~ 2.31 GB（桌面程式占用）；載入後約 7.0 ~ 7.3 GB。**llama-server 約占 4.9 ~ 5.0 GB**，12 GB 卡還剩約 4.9 GB |
+| 伺服器啟動 | 檔案已在系統快取時約 3 秒就可連線；經 `ai_draft.start_local_bonsai()` 含健康檢查約 5 秒。第一次（磁碟冷）會久一點，預設等待上限 60 秒 |
+| 關閉 | `ai_draft.stop_local_bonsai()`（`taskkill /T /F`）約 1.6 秒，顯存回到 2.3 GB，沒有殘留 `llama-server.exe` |
+
+注意：Windows 的 `nvidia-smi` 看不到單一程式的顯存（顯示 `N/A`），所以上面的顯存是「整張卡」的使用量，llama-server 的占用是前後相減。
+
+## 5. 準確度提醒
+
+測試圖（`tests/fixtures/bonsai_order_sample.png`，自己畫的虛構叫車單）讀出的結果，欄位全部抓對，但把「新竹縣**竹北市**虛構路8號」讀成「新竹縣**新竹北市**虛構路8號」。同一張圖用文字送則完全正確。1-bit 模型讀圖偶爾會有字級錯誤，所以維持原設計：**AI 只填草稿，一定要人工核對**。
+
+## 6. 重新驗證
+
+1. 另開視窗執行 `start_bonsai.bat`，等到出現 `listening on`。
+2. 執行 `.venv\Scripts\python tools\bonsai_smoke.py`（加 `--all-formats` 兩種 `response_format` 都試；加 `--no-think` 用於沒帶 `--reasoning off` 的伺服器；`--image 某張.png` 換圖）。全部通過結束碼為 0。
+3. 腳本不會啟動或關閉伺服器；用完在 `start_bonsai.bat` 視窗按 Ctrl+C。
+
+測試圖是用 Windows 內建字型畫的虛構內容（「範例貿易股份有限公司」、「範例路100號」等），沒有任何真實客戶資料。

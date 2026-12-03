@@ -13,7 +13,10 @@ def default_path() -> Path:
 
 
 def parse(text: str) -> dict[str, str]:
-    """把 KEY=VALUE 的文字讀成 dict：空行、# 開頭的行、沒有 = 的行略過；值頭尾的空白與成對的引號去掉。"""
+    """把 KEY=VALUE 的文字讀成 dict：空行、# 開頭的行、沒有 = 的行略過；值頭尾的空白與成對的引號去掉。
+
+    值照原樣保留，不處理行尾註解（金鑰裡可能有 #）：`KEY=0  # 說明` 的值是 `0  # 說明`，註解要單獨一行。
+    """
     values: dict[str, str] = {}
     for raw in text.splitlines():
         line = raw.strip()

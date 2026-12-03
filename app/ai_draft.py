@@ -19,6 +19,9 @@ import httpx
 from . import db, guardrails, parsers
 
 DEFAULT_BONSAI_URL = "http://127.0.0.1:8088"
+# 啟動器（launcher.py）啟動看板時會設這個環境變數，表示本機 AI 由啟動器管：看板不自己開 AI。
+BONSAI_OWNER_ENV = "TAISONG_BONSAI_OWNER"
+BONSAI_OWNER_LAUNCHER = "launcher"
 BONSAI_MODEL_LABEL = "1-bit Bonsai 27B (本機)"
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -128,13 +131,45 @@ def bonsai_health(timeout: float = 1.2) -> dict[str, Any]:
         }
 
 
+def bonsai_http_responds(timeout: float = 1.2) -> bool:
+    """AI 的位址有沒有任何 HTTP 回應（含載入模型中的 503）；連不上才是 False。永不丟出例外。
+
+    只用來決定「能不能再開一個」：503 代表已經有 llama-server 佔著這個埠、正在載入，不能再開第二個。
+    看板的 AI 燈號仍然只認 200（bonsai_health）。
+    """
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            client.get(f"{bonsai_base_url()}/health")
+        return True
+    except Exception:
+        return False
+
+
 def start_local_bonsai(timeout: float = 60.0) -> dict[str, Any]:
-    """由網頁一鍵啟動本機 1-bit Bonsai 27B 推論服務（純本機 127.0.0.1）。"""
+    """由網頁一鍵啟動本機 1-bit Bonsai 27B 推論服務（純本機 127.0.0.1）。
+
+    永遠不會開出第二個 llama-server：
+    - 由啟動器管理時（TAISONG_BONSAI_OWNER=launcher）看板完全不開 AI，離線時啟動器 10 秒後自己重開；
+    - /health 回 200（已在線）或任何其他 HTTP 回應（例如載入中的 503）都代表已經有人開著，直接返回。
+    """
     global _managed_proc, _managed_log
     with _proc_lock:
         current = bonsai_health()
+        if os.environ.get(BONSAI_OWNER_ENV) == BONSAI_OWNER_LAUNCHER and not current["online"]:
+            return {
+                **current,
+                "started": False,
+                "message": "本機 AI 由啟動器管理，離線時會自動重開（約 10 秒後開始載入模型），不需要手動啟動。"
+                "若一直沒有恢復，請看 logs 資料夾裡的 launcher.log。",
+            }
         if current["online"]:
             return {**current, "started": False, "message": "本機 AI 已在線運作中"}
+        if not _is_managed_alive() and bonsai_http_responds():
+            return {
+                **current,
+                "started": False,
+                "message": "本機 AI 正在啟動（載入模型中），請稍候幾十秒，不需要再按一次。",
+            }
 
         if not bonsai_assets_available():
             raise db.AppError("這台電腦未安裝本機 AI 模型檔，可繼續使用文字／Excel 規則解析與手動建單。")

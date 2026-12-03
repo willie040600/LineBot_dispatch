@@ -7,8 +7,10 @@
 任一個程序結束就等 10 秒後重開（只重開結束的那一個）；1 分鐘內連續當掉 5 次就改等 10 分鐘。
 所有輸出（含兩個程序的）寫到 logs/launcher.log，超過 5 MB 換新檔（舊的留成 launcher.log.1）。
 
-AI 由誰管：啟動器在跑的時候，AI 由啟動器管。啟動前、重開前都先探測 /health，
-已經有人（例如網頁上的「啟動 AI」按鈕、或手動執行 start_bonsai.bat）把它開起來就沿用，絕不再開第二個 llama-server。
+AI 由誰管：啟動器在跑的時候，AI 由啟動器管。
+- 啟動器給看板的環境變數有 TAISONG_BONSAI_OWNER=launcher，看板的「啟動 AI」按鈕因此完全不會自己開 AI。
+- 啟動前、重開前都先探測 /health：只要有任何 HTTP 回應（200，或模型載入中的 503），就代表已經有人
+  （例如手動執行 start_bonsai.bat）把它開起來了，沿用它，絕不再開第二個 llama-server。
 
 設定從 local_settings.env 讀（見 local_settings.env.example），已經存在的環境變數優先。
 """
@@ -22,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -70,6 +73,20 @@ def bonsai_online(timeout: float = 1.5) -> bool:
     try:
         with _OPENER.open(f"{bonsai_url()}/health", timeout=timeout) as resp:
             return resp.status == 200
+    except Exception:
+        return False
+
+
+def bonsai_responding(timeout: float = 1.5) -> bool:
+    """AI 的位址有沒有任何 HTTP 回應（含載入模型中的 503）；連不上才是 False。永不丟例外。
+
+    決定「要不要再開一個」用這個，不用 bonsai_online：載入中（503）也已經有 llama-server 佔著埠，再開會變兩個。
+    """
+    try:
+        with _OPENER.open(f"{bonsai_url()}/health", timeout=timeout):
+            return True
+    except urllib.error.HTTPError:
+        return True  # 有回應，只是不是 2xx（例如 503 載入中）
     except Exception:
         return False
 
@@ -181,7 +198,7 @@ class Service:
             return
         if self.skip_if is not None and self.skip_if():
             if not self._skipping:
-                log(f"{self.name} 已經在線上（不是啟動器開的），沿用它，不再開第二個")
+                log(f"{self.name} 已經有人開著（在線上或載入中，不是啟動器開的），沿用它，不再開第二個")
                 self._skipping = True
             self.restart_at = now + RESTART_DELAY  # 之後每 10 秒再看一次它還在不在
             return
@@ -216,7 +233,9 @@ def wait_for_bonsai(bonsai: Service, timeout: float = BONSAI_WAIT) -> bool:
         if bonsai_online():
             log("本機 AI 已就緒")
             return True
-        if bonsai.proc is None or bonsai.proc.poll() is not None:
+        # 沿用別人開的（沒有自己的程序、但埠有回應）：它還在載入就繼續等。
+        adopted = bonsai.proc is None and bonsai_responding()
+        if not adopted and (bonsai.proc is None or bonsai.proc.poll() is not None):
             log("本機 AI 程序已經結束，先不等它，看板會顯示 AI 離線")
             return False
         STOP.wait(1.0)
@@ -249,10 +268,22 @@ def build_env() -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"  # 子程序輸出一律 UTF-8，才不會在繁中 Windows 的 log 裡變亂碼
     env["PYTHONUNBUFFERED"] = "1"
+    env["TAISONG_BONSAI_OWNER"] = "launcher"  # 告訴看板：AI 由啟動器管，看板的「啟動 AI」按鈕不要自己開
     url = bonsai_url()
     env["BONSAI_API_URL"] = url  # 看板連的位址
     env["BONSAI_PORT"] = str(urlparse(url).port or 8088)  # start_bonsai.bat 聽的埠號
     return env
+
+
+def build_services(env: dict[str, str], host: str, port: str) -> tuple[Service, Service]:
+    """(本機 AI, 看板)。AI 用 bonsai_responding 判斷有沒有人已經開著（含載入中），有就沿用、不開第二個。"""
+    bonsai = Service("bonsai", ["cmd", "/c", str(ROOT / "start_bonsai.bat")], env, skip_if=bonsai_responding)
+    board = Service(
+        "board",
+        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port, "--workers", "1"],
+        env,
+    )
+    return bonsai, board
 
 
 def _request_stop(_signum, _frame) -> None:
@@ -278,13 +309,7 @@ def main() -> int:
 
     host = os.environ.get("HOST") or "0.0.0.0"
     port = os.environ.get("PORT") or "8090"
-    env = build_env()
-    bonsai = Service("bonsai", ["cmd", "/c", str(ROOT / "start_bonsai.bat")], env, skip_if=bonsai_online)
-    board = Service(
-        "board",
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port, "--workers", "1"],
-        env,
-    )
+    bonsai, board = build_services(build_env(), host, port)
     log(f"啟動器開始執行：看板 http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}，AI {bonsai_url()}")
     try:
         bonsai.tick(time.monotonic())

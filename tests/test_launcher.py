@@ -1,13 +1,17 @@
 """Windows 啟動器：local_settings.env 載入與重開（退避）邏輯。全為虛構資料，不會真的啟動任何程序。"""
 from __future__ import annotations
 
+import http.server
 import io
 import os
+import socket
+import threading
+from types import SimpleNamespace
 
 import pytest
 
 import launcher
-from app import local_config
+from app import ai_draft, local_config
 
 
 def _fresh_env(monkeypatch, *names: str) -> None:
@@ -77,6 +81,26 @@ def test_local_config_default_path_can_be_redirected(monkeypatch, tmp_path):
     assert local_config.default_path() == tmp_path / "x.env"
 
 
+def test_local_config_keeps_values_as_is_without_stripping_inline_comments(tmp_path):
+    """值照原樣保留（金鑰裡可能有 #），所以行內註解不會被去掉；範例檔因此要求註解單獨一行。"""
+    env_file = tmp_path / "local_settings.env"
+    env_file.write_text("TEST_LC_TOKEN=ab#cd\nTEST_LC_FLAG=0   # production\n", encoding="utf-8")
+
+    values = local_config.parse(env_file.read_text(encoding="utf-8"))
+
+    assert values["TEST_LC_TOKEN"] == "ab#cd"
+    assert values["TEST_LC_FLAG"] == "0   # production"
+
+
+def test_example_file_tells_people_not_to_put_comments_after_values():
+    example = (local_config.PROJECT_ROOT / "local_settings.env.example").read_text(encoding="utf-8-sig")
+    assert "值的後面不要加註解；註解請單獨一行用 # 開頭" in example
+    # 範例檔本身也照這個規則寫：每個 KEY=VALUE 的值後面沒有 # 註解。
+    for line in example.splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            assert "#" not in line.partition("=")[2], line
+
+
 def test_restart_backoff():
     # 前 4 次當掉：等 10 秒（crash_times 已包含這一次）。
     assert launcher.next_delay([100.0], 100.0) == 10
@@ -121,6 +145,82 @@ def test_build_env_keeps_bonsai_url_and_port_in_step(monkeypatch):
     assert env["BONSAI_API_URL"] == "http://127.0.0.1:9099"
     assert env["BONSAI_PORT"] == "9099"
     assert env["PYTHONUTF8"] == "1"
+
+
+def test_build_env_marks_the_launcher_as_bonsai_owner():
+    """看板收到這個標記就不會自己開 AI；值要和 app/ai_draft.py 認的一樣。"""
+    env = launcher.build_env()
+    assert env[ai_draft.BONSAI_OWNER_ENV] == ai_draft.BONSAI_OWNER_LAUNCHER
+
+
+@pytest.fixture()
+def fake_llama_server(monkeypatch):
+    """本機起一個只回固定狀態碼的 HTTP 伺服器當 llama-server；holder.status 可以隨時改（503 = 模型載入中）。"""
+    holder = SimpleNamespace(status=503)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(holder.status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("BONSAI_API_URL", f"http://127.0.0.1:{server.server_address[1]}")
+    yield holder
+    server.shutdown()
+    server.server_close()
+
+
+def test_probes_tell_ready_loading_and_absent_apart(fake_llama_server, monkeypatch):
+    fake_llama_server.status = 200
+    assert launcher.bonsai_online() is True and launcher.bonsai_responding() is True
+    fake_llama_server.status = 503  # 模型載入中：還沒好，但已經有人佔著
+    assert launcher.bonsai_online() is False and launcher.bonsai_responding() is True
+
+    with socket.socket() as sock:  # 找一個沒人聽的埠
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+    monkeypatch.setenv("BONSAI_API_URL", f"http://127.0.0.1:{free_port}")
+    assert launcher.bonsai_online() is False and launcher.bonsai_responding() is False
+
+
+def test_launcher_does_not_spawn_a_second_bonsai_while_it_is_loading(fake_llama_server, popen_calls):
+    """AI（別人開的）還在載入、/health 回 503 時，啟動器不能因為「還沒 200」就再開一個。"""
+    fake_llama_server.status = 503
+    bonsai, _board = launcher.build_services({}, "127.0.0.1", "8090")
+    assert bonsai.skip_if is launcher.bonsai_responding  # main() 組出來的就是這個判斷
+
+    bonsai.tick(0.0)
+    bonsai.tick(10.0)
+    assert popen_calls == [] and bonsai.proc is None
+
+    fake_llama_server.status = 200
+    bonsai.tick(20.0)
+    assert popen_calls == []  # 載入完成也還是沿用
+
+
+def test_wait_for_bonsai_keeps_waiting_for_an_adopted_loading_bonsai(monkeypatch):
+    """沿用別人開的、還在載入的 AI：繼續等到 200，不能當成「程序已經結束」就放棄。"""
+    online = iter([False, False, True])
+    monkeypatch.setattr(launcher, "bonsai_online", lambda: next(online))
+    monkeypatch.setattr(launcher, "bonsai_responding", lambda: True)
+    monkeypatch.setattr(launcher, "STOP", SimpleNamespace(is_set=lambda: False, wait=lambda seconds: None))
+    adopted = launcher.Service("bonsai", ["fake"], {})  # 沒有自己的程序（proc 是 None）
+
+    assert launcher.wait_for_bonsai(adopted, timeout=30) is True
+
+
+def test_wait_for_bonsai_gives_up_when_nothing_is_there(monkeypatch):
+    monkeypatch.setattr(launcher, "bonsai_online", lambda: False)
+    monkeypatch.setattr(launcher, "bonsai_responding", lambda: False)
+    monkeypatch.setattr(launcher, "STOP", SimpleNamespace(is_set=lambda: False, wait=lambda seconds: None))
+    nothing = launcher.Service("bonsai", ["fake"], {})
+
+    assert launcher.wait_for_bonsai(nothing, timeout=30) is False
 
 
 class _FakeProc:

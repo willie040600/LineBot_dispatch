@@ -1,12 +1,13 @@
 """本機 AI 程序的啟動與關閉（app/ai_draft.py 的 start_local_bonsai／stop_local_bonsai）。
 
-全部用假的 subprocess.Popen／subprocess.run，不會真的啟動任何程序、也不會碰顯卡。
+全部用假的 subprocess.Popen／subprocess.run 和假的 httpx.Client，不會真的啟動任何程序、不會連網、也不會碰顯卡。
 """
 from __future__ import annotations
 
 import subprocess
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app import ai_draft
@@ -35,9 +36,12 @@ class FakeProc:
 
 @pytest.fixture()
 def bonsai(isolated_db, monkeypatch, tmp_path):
-    """把 ai_draft 換成「假平台 win32＋假檔案＋假程序」：回傳記錄 Popen／taskkill 呼叫的物件。"""
+    """把 ai_draft 換成「假平台 win32＋假檔案＋假程序＋假的 /health」：回傳記錄 Popen／taskkill 呼叫的物件。
+
+    `http_status` 控制假的 GET /health：None＝連不上、200＝在線、503＝模型載入中。
+    """
     state = SimpleNamespace(
-        popen_calls=[], run_calls=[], procs=[], online=False, taskkill=None, taskkill_returncode=0,
+        popen_calls=[], run_calls=[], procs=[], http_status=None, taskkill=None, taskkill_returncode=0,
     )
     script = tmp_path / "start_bonsai.bat"
     paths = (script, tmp_path / "llama-server.exe", tmp_path / "model.gguf", tmp_path / "mmproj.gguf")
@@ -49,15 +53,30 @@ def bonsai(isolated_db, monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(ai_draft, "_managed_proc", None)
     monkeypatch.setattr(ai_draft, "_managed_log", None)
+    # 位址與埠號、以及「AI 由啟動器管」的標記都不能從開發者自己的環境漏進來。
+    for name in ("BONSAI_API_URL", "BONSAI_PORT", ai_draft.BONSAI_OWNER_ENV):
+        monkeypatch.delenv(name, raising=False)
 
-    def _health(timeout: float = 1.2):
-        return {"online": state.online, "managed": ai_draft._is_managed_alive(), "can_start": True, "url": "x"}
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, url, **kwargs):
+            if state.http_status is None:
+                raise httpx.ConnectError("refused")
+            return SimpleNamespace(status_code=state.http_status)
 
     def _popen(command, **kwargs):
         proc = FakeProc()
         state.popen_calls.append((command, kwargs))
         state.procs.append(proc)
-        state.online = True  # 程序開起來後 /health 就回 200
+        state.http_status = 200  # 程序開起來後 /health 就回 200
         return proc
 
     def _run(command, **kwargs):
@@ -68,7 +87,7 @@ def bonsai(isolated_db, monkeypatch, tmp_path):
             state.procs[-1].code = 1  # taskkill 成功：程序和它的子程序都結束了
         return SimpleNamespace(returncode=state.taskkill_returncode, stdout=b"", stderr=b"")
 
-    monkeypatch.setattr(ai_draft, "bonsai_health", _health)
+    monkeypatch.setattr(ai_draft.httpx, "Client", _Client)
     monkeypatch.setattr(subprocess, "Popen", _popen)
     monkeypatch.setattr(subprocess, "run", _run)
     state.script = script
@@ -100,7 +119,7 @@ def test_start_runs_the_bat_with_full_path_and_stop_kills_the_tree(bonsai):
 
 def test_start_is_a_noop_when_bonsai_already_answers(bonsai):
     """啟動器（或別人）已經把 AI 開起來：網頁的啟動按鈕不能再開第二個 llama-server。"""
-    bonsai.online = True
+    bonsai.http_status = 200
 
     result = ai_draft.start_local_bonsai(timeout=5)
 
@@ -110,6 +129,42 @@ def test_start_is_a_noop_when_bonsai_already_answers(bonsai):
     # 不是網頁開的，網頁的關閉按鈕也不會動它。
     assert ai_draft.stop_local_bonsai()["stopped"] is False
     assert bonsai.run_calls == []
+
+
+def test_start_is_a_noop_while_bonsai_is_still_loading(bonsai):
+    """模型載入中 /health 回 503：燈號仍是離線，但已經有 llama-server 佔著埠，不能再開第二個。"""
+    bonsai.http_status = 503
+
+    result = ai_draft.start_local_bonsai(timeout=5)
+
+    assert result["started"] is False
+    assert result["online"] is False  # 燈號照舊：503 算還沒好
+    assert "載入" in result["message"]
+    assert bonsai.popen_calls == []
+    assert ai_draft._managed_proc is None and ai_draft._managed_log is None
+
+
+def test_start_is_blocked_when_the_launcher_owns_bonsai(bonsai, monkeypatch):
+    """看板由啟動器啟動（TAISONG_BONSAI_OWNER=launcher）：不管 AI 現在是離線、載入中還是在線，看板都不開 AI。"""
+    monkeypatch.setenv(ai_draft.BONSAI_OWNER_ENV, ai_draft.BONSAI_OWNER_LAUNCHER)
+
+    for status in (None, 503):  # 連不上（啟動器 10 秒後會重開）、載入中
+        bonsai.http_status = status
+        result = ai_draft.start_local_bonsai(timeout=5)
+        assert result["started"] is False
+        assert "啟動器" in result["message"] and "自動重開" in result["message"]
+
+    bonsai.http_status = 200
+    result = ai_draft.start_local_bonsai(timeout=5)
+    assert result["started"] is False and "在線" in result["message"]
+    assert bonsai.popen_calls == []
+    assert ai_draft._managed_proc is None and ai_draft._managed_log is None
+
+
+@pytest.mark.parametrize(("status", "expected"), [(None, False), (200, True), (503, True), (404, True)])
+def test_http_responds_counts_any_http_answer(bonsai, status, expected):
+    bonsai.http_status = status
+    assert ai_draft.bonsai_http_responds() is expected
 
 
 @pytest.mark.parametrize(

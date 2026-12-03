@@ -1,0 +1,13 @@
+name = "taisong-line-relay"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# 機密值一律用 `wrangler secret put` 設定，不寫在這裡：
+#   CHANNEL_SECRET   LINE Messaging API 的 Channel secret（驗證簽章用）
+#   RELAY_PULL_KEY   辦公室看板拉取／確認事件用的金鑰（自行產生的長亂數）
+#   SHADOW_GAS_URL   （選填）舊 Google Apps Script 網址，並行轉送用
+
+[[d1_databases]]
+binding = "INBOX_DB"
+database_name = "taisong-line-inbox"
+database_id = "REPLACE_WITH_YOUR_D1_ID"

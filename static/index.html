@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>桃園台崧物流｜內網派車看板（先取號再貼 LINE）</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">台崧</div>
+      <div>
+        <h1>桃園台崧物流｜內網派車看板</h1>
+        <p class="subtitle">先登錄取號、再貼回 LINE｜自動核對，減少漏單</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <div id="aiStatusPill" class="pill pill-muted" title="草稿辨識連線狀態">草稿辨識檢查中…</div>
+      <button class="btn btn-sm btn-outline hidden" id="btnToggleAi" type="button">⚡ 啟動本機 AI</button>
+      <button class="btn btn-secondary" id="btnOpenLineInbox" type="button" title="LINE 收件匣">📡 LINE 收件匣 <span id="lineInboxCount" class="count-badge hidden">0</span></button>
+      <button class="btn btn-secondary" id="btnOpenRoster">📋 產生大車／小車總表</button>
+      <button class="btn btn-secondary" id="btnOpenSnapshots">16:30 快照 / 異動</button>
+      <button class="btn btn-secondary" id="btnOpenPushLogs">LINE 推播紀錄</button>
+      <a class="btn btn-outline" href="/api/export/csv" download>匯出 CSV</a>
+      <a class="btn btn-outline" href="/api/export/xlsx" download>匯出 Excel</a>
+      <button class="btn btn-ghost hidden" data-demo-only id="btnResetDemo" title="還原 5 筆虛構示範情境">重設示範</button>
+      <button class="btn btn-primary" id="btnNewOrder">＋ 新增派單取號</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- KPI 摘要列 -->
+    <section class="kpi-grid" id="kpiGrid">
+      <div class="kpi-card">
+        <span class="kpi-label">今日活躍派單</span>
+        <strong class="kpi-value" id="kpiTotal">-</strong>
+      </div>
+      <div class="kpi-card kpi-danger">
+        <span class="kpi-label">紅燈待核對（擋錯中）</span>
+        <strong class="kpi-value" id="kpiRed">-</strong>
+      </div>
+      <div class="kpi-card kpi-warning">
+        <span class="kpi-label">已派未確認</span>
+        <strong class="kpi-value" id="kpiUnacked">-</strong>
+      </div>
+      <div class="kpi-card kpi-purple">
+        <span class="kpi-label">16:30 後新增／異動</span>
+        <strong class="kpi-value" id="kpiPost1630">-</strong>
+      </div>
+      <div class="kpi-card kpi-amber">
+        <span class="kpi-label">換車待原司機確認取消</span>
+        <strong class="kpi-value" id="kpiHandoff">-</strong>
+      </div>
+    </section>
+
+    <!-- 搜尋與篩選列 -->
+    <section class="toolbar">
+      <div class="toolbar-left">
+        <input type="search" id="searchInput" class="input search-input" placeholder="搜尋單號（如 #1201-001）、客戶、地點或司機姓名…" />
+        <select id="fleetFilter" class="input select-input">
+          <option value="全部">車隊：全部</option>
+          <option value="大車">大車</option>
+          <option value="小車">小車</option>
+          <option value="跨隊支援">跨隊支援</option>
+        </select>
+        <label class="toggle-chip">
+          <input type="checkbox" id="filterPost1630" />
+          <span>僅看 16:30 後異動</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="filterReturn" />
+          <span>僅看跨日回程</span>
+        </label>
+      </div>
+      <div class="toolbar-right">
+        <span id="syncStatus" class="muted" role="status">正在同步…</span>
+        <span class="actor-box">
+          目前操作員：
+          <input type="text" id="actorInput" class="input actor-input" value="內勤調度員" />
+        </span>
+        <button class="btn btn-amber" id="btnCapture1630">拍攝 16:30 收單快照</button>
+      </div>
+    </section>
+
+    <!-- 四欄派車看板 -->
+    <section class="board-grid" id="boardGrid">
+      <div class="board-col col-verify">
+        <div class="col-header">
+          <div>
+            <h2>1. 待核對</h2>
+            <span class="col-desc">草稿待確認／紅燈提醒，核對後才可派車</span>
+          </div>
+          <span class="col-count" id="count-pending_verify">0</span>
+        </div>
+        <div class="col-body" id="col-pending_verify"></div>
+      </div>
+
+      <div class="board-col col-ready">
+        <div class="col-header">
+          <div>
+            <h2>2. 待派車</h2>
+            <span class="col-desc">已核對無誤，或尚有拆分副車待指派</span>
+          </div>
+          <span class="col-count" id="count-ready_dispatch">0</span>
+        </div>
+        <div class="col-body" id="col-ready_dispatch"></div>
+      </div>
+
+      <div class="board-col col-unacked">
+        <div class="col-header">
+          <div>
+            <h2>3. 已派未確認</h2>
+            <span class="col-desc">已指派司機，待群組回覆收到</span>
+          </div>
+          <span class="col-count" id="count-dispatched_unacked">0</span>
+        </div>
+        <div class="col-body" id="col-dispatched_unacked"></div>
+      </div>
+
+      <div class="board-col col-changed">
+        <div class="col-header">
+          <div>
+            <h2>4. 異動待通知</h2>
+            <span class="col-desc">16:30 後改單、換車待原司機取消確認</span>
+          </div>
+          <span class="col-count" id="count-changed_notify">0</span>
+        </div>
+        <div class="col-body" id="col-changed_notify"></div>
+      </div>
+    </section>
+
+    <!-- 出車中／已完成區域 -->
+    <section class="secondary-section">
+      <div class="secondary-header">
+        <h3>出車中 ／ 已完成派單（母單須全數車次完成才可結案）</h3>
+        <span class="muted" id="secondarySummary">共 0 單</span>
+      </div>
+      <div class="secondary-grid" id="secondaryGrid"></div>
+    </section>
+  </main>
+
+  <!-- 新增派單 Modal（貼文字 / 上傳 Excel / 上傳貨照） -->
+  <div class="modal-backdrop hidden" id="intakeModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>新增派單（先登錄取號 ➔ 自動產生 #單號再貼回 LINE）</h3>
+        <button class="icon-btn" data-close="intakeModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="tabText">1. 貼上 LINE 文字</button>
+          <button class="tab-btn" data-tab="tabExcel">2. 上傳客戶 Excel (.xlsx)</button>
+          <button class="tab-btn" data-tab="tabImage">3. 上傳貨單／表格圖片</button>
+        </div>
+
+        <div class="tab-panel" id="tabText">
+          <div class="parse-row">
+            <textarea id="intakeRawText" class="input textarea" rows="4" placeholder="貼上客戶 LINE 訊息，例如：&#10;客戶：北區電子廠 A&#10;龜山倉 → 桃園物流中心 12/04 (週三) 26T大車&#10;1. 主機板箱 6板 1,480kg&#10;2. 電源模組 5板 1,325kg&#10;總重：2,500kg"></textarea>
+            <div class="parse-actions">
+              <label class="checkbox-inline">
+                <input type="checkbox" id="intakeUseAi" checked />
+                <span>使用草稿辨識輔助（離線仍可讀取文字）</span>
+              </label>
+              <button class="btn btn-secondary hidden" data-demo-only id="btnFillSampleText" type="button">填入測試矛盾文字</button>
+              <button class="btn btn-primary" id="btnParseText" type="button">整理草稿並自動核對</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel hidden" id="tabExcel">
+          <div class="upload-box">
+            <p>上傳客戶 Excel 派車單，系統會逐筆加總重量與件數，自動核對表頭總量。</p>
+            <div class="upload-controls">
+              <input type="file" id="intakeExcelFile" accept=".xlsx" />
+              <button class="btn btn-primary" id="btnParseExcel" type="button">解析 Excel 並檢核</button>
+              <a class="btn btn-outline hidden" data-demo-only href="/api/demo/sample-xlsx" download>下載虛構範例 Excel（含加總矛盾）</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel hidden" id="tabImage">
+          <div class="upload-box">
+            <p>上傳貨單或表格照片，辨識後填入草稿；辨識暫時無法使用時，會保存原圖供手動建單。</p>
+            <div class="upload-controls">
+              <input type="file" id="intakeImageFile" accept="image/*" />
+              <button class="btn btn-primary" id="btnParseImage" type="button">讀取圖片草稿</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="parseBanner" class="banner hidden"></div>
+        <div id="intakeGuardrailsPreview" class="guardrail-list hidden"></div>
+
+        <form id="createOrderForm" class="form-grid">
+          <input type="hidden" id="fSource" value="manual" />
+          <input type="hidden" id="fAttachmentId" value="" />
+          <input type="hidden" id="fLineEventId" value="" />
+          <div class="field">
+            <label>客戶名稱 *</label>
+            <input type="text" id="fCustomer" class="input" required placeholder="例如：北區電子廠 A" />
+          </div>
+          <div class="field">
+            <label>車隊別</label>
+            <select id="fFleetType" class="input">
+              <option value="未指定">未指定</option>
+              <option value="大車">大車</option>
+              <option value="小車">小車</option>
+              <option value="跨隊支援">跨隊支援</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>起點（提貨地）*</label>
+            <input type="text" id="fOrigin" class="input" required placeholder="例如：龜山科技園區 A 倉" />
+          </div>
+          <div class="field">
+            <label>迄點（送貨地）*</label>
+            <input type="text" id="fDestination" class="input" required placeholder="例如：桃園國際物流中心" />
+          </div>
+          <div class="field">
+            <label>出車日 *</label>
+            <input type="date" id="fShipDate" class="input" required />
+          </div>
+          <div class="field">
+            <label>跨日回程日（選填）</label>
+            <input type="date" id="fReturnDate" class="input" />
+          </div>
+          <div class="field">
+            <label>客戶原文日期（供星期檢核）</label>
+            <input type="text" id="fDateText" class="input" placeholder="例如：12/04 (週三)" />
+          </div>
+          <div class="field">
+            <label>板數／箱數摘要</label>
+            <input type="text" id="fPalletText" class="input" placeholder="例如：15板 或 1板+1箱" />
+          </div>
+          <div class="field">
+            <label>客戶表頭總重 (kg)</label>
+            <input type="number" step="0.1" id="fStatedWeight" class="input" placeholder="例如：3119" />
+          </div>
+          <div class="field">
+            <label>總件數</label>
+            <input type="number" step="1" id="fStatedPieces" class="input" placeholder="例如：15" />
+          </div>
+          <div class="field field-full">
+            <label>備註</label>
+            <input type="text" id="fNote" class="input" placeholder="交貨注意事項、尾門需求、聯繫窗口代號…" />
+          </div>
+          <div class="field field-full">
+            <div class="items-header">
+              <label>貨物明細（系統自動加總比對客戶表頭總重）</label>
+              <button type="button" class="btn btn-sm btn-secondary" id="btnAddDraftItem">＋ 新增明細列</button>
+            </div>
+            <div id="draftItemsContainer" class="items-editor"></div>
+          </div>
+          <div class="modal-footer field-full">
+            <button type="button" class="btn btn-ghost" data-close="intakeModal">取消</button>
+            <button type="submit" class="btn btn-primary">建單並取得 #單號</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 建單完成：一鍵複製 LINE 彈窗 -->
+  <div class="modal-backdrop hidden" id="copyLineModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="copyLineTitle">已成功建單取號！</h3>
+        <button class="icon-btn" data-close="copyLineModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">請直接複製下方含唯一單號的標準訊息，貼回原本的客戶／司機 LINE 群組即可：</p>
+        <pre id="copyLinePre" class="line-preview"></pre>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" data-close="copyLineModal">關閉</button>
+          <button class="btn btn-primary" id="btnCopyLineNow">一鍵複製 LINE 訊息</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 訂單詳情側邊抽屜 -->
+  <div class="drawer-backdrop hidden" id="detailDrawer">
+    <aside class="drawer">
+      <div class="drawer-header">
+        <div>
+          <div class="drawer-title-row">
+            <h2 id="dOrderNo">#1201-001</h2>
+            <span class="badge" id="dVersion">v1</span>
+            <span class="badge" id="dStatus">待核對</span>
+            <span class="badge badge-purple hidden" id="dPost1630">16:30 後異動</span>
+          </div>
+          <p class="muted" id="dSubtitle"></p>
+        </div>
+        <button class="icon-btn" id="btnCloseDrawer">✕</button>
+      </div>
+
+      <div class="drawer-body" id="drawerContent"></div>
+    </aside>
+  </div>
+
+  <!-- 樂觀鎖 HTTP 409 衝突比對彈窗 -->
+  <div class="modal-backdrop hidden" id="conflictModal">
+    <div class="modal modal-lg">
+      <div class="modal-header modal-header-danger">
+        <h3>⚠️ 同事已先修改這張單，您的輸入已保留</h3>
+        <button class="icon-btn" data-close="conflictModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="conflictMessage" class="conflict-msg"></p>
+        <div class="conflict-compare">
+          <div class="compare-box">
+            <h4>您尚未送出的編輯草稿（完整保留）</h4>
+            <pre id="conflictDraftPre"></pre>
+          </div>
+          <div class="compare-box compare-latest">
+            <h4>系統目前最新版本（其他人剛存檔）</h4>
+            <pre id="conflictLatestPre"></pre>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" id="btnReloadLatest">改採最新版並關閉</button>
+          <button class="btn btn-primary" id="btnRetryWithLatest">以我剛填的草稿覆寫到最新版</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 16:30 快照檢視彈窗 -->
+  <div class="modal-backdrop hidden" id="snapshotModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>16:30 收單快照與事後異動清單</h3>
+        <button class="icon-btn" data-close="snapshotModal">✕</button>
+      </div>
+      <div class="modal-body" id="snapshotModalBody"></div>
+    </div>
+  </div>
+
+  <!-- 單向 LINE Push 紀錄彈窗 -->
+  <div class="modal-backdrop hidden" id="pushModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>LINE 提醒發送紀錄</h3>
+        <button class="icon-btn" data-close="pushModal">✕</button>
+      </div>
+      <div class="modal-body" id="pushModalBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="rosterModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="rosterTitle">
+      <div class="modal-header">
+        <h3 id="rosterTitle">大車／小車 LINE 總表</h3>
+        <button class="icon-btn" data-close="rosterModal" aria-label="關閉總表">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="roster-controls">
+          <label>出車日期 <input type="date" id="rosterDate" class="input" /></label>
+          <div class="roster-fleets" role="group" aria-label="選擇車隊">
+            <button class="btn btn-primary" data-roster-fleet="大車" aria-pressed="true">大車 (17:12)</button>
+            <button class="btn btn-outline" data-roster-fleet="小車" aria-pressed="false">小車 (17:30)</button>
+          </div>
+          <button class="btn btn-secondary" id="btnRefreshRoster">更新總表</button>
+        </div>
+        <p id="rosterCounts" class="banner" role="status"></p>
+        <textarea id="rosterText" class="input roster-text" readonly aria-label="可複製的 LINE 總表"></textarea>
+        <div class="modal-footer"><button id="btnCopyRoster" class="btn btn-primary" disabled>一鍵複製總表貼 LINE</button></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- LINE 收件匣 -->
+  <div class="modal-backdrop hidden" id="lineInboxModal">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="lineInboxTitle">
+      <div class="modal-header">
+        <h3 id="lineInboxTitle">📡 LINE 收件匣</h3>
+        <button class="icon-btn" data-close="lineInboxModal" aria-label="關閉收件匣">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="lineRelayStatus" class="banner" role="status">讀取中…</p>
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="lineTabPending" type="button">待處理訊息</button>
+          <button class="tab-btn" data-tab="lineTabGroups" type="button">群組角色設定</button>
+          <button class="tab-btn hidden" data-demo-only data-tab="lineTabDemo" type="button">示範模擬</button>
+        </div>
+
+        <div class="tab-panel" id="lineTabPending">
+          <div id="linePendingList"></div>
+          <details class="section-card line-history" id="lineHistoryBox">
+            <summary>最近紀錄（已綁單／回覆／已轉單／忽略）</summary>
+            <div id="lineHistoryList"></div>
+          </details>
+        </div>
+
+        <div class="tab-panel hidden" id="lineTabGroups">
+          <p class="muted">新群組一律先「忽略（僅紀錄）」。設定為專車／客戶／大車／小車後，該群組的文字、圖片與檔案才會進入待處理訊息。</p>
+          <div id="lineGroupsList"></div>
+        </div>
+
+        <div class="tab-panel hidden" id="lineTabDemo">
+          <p class="muted">不需連網，模擬 LINE 群組訊息進來的三種情況：</p>
+          <div class="line-demo-actions">
+            <button class="btn btn-primary" type="button" data-line-action="simulate" data-line-sim="new_order">1. 模擬專車群叫車進收件匣</button>
+            <button class="btn btn-secondary" type="button" data-line-action="simulate" data-line-sim="echo_loop">2. 模擬貼回 #1201-001 防迴圈綁定</button>
+            <button class="btn btn-amber" type="button" data-line-action="simulate" data-line-sim="reply_change">3. 模擬客戶回覆 #1201-001 改期</button>
+          </div>
+          <p id="lineDemoResult" class="banner hidden" role="status"></p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

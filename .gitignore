@@ -9,3 +9,7 @@ engines/
 *.log
 logs/
 __pycache__/
+*.pyc
+.pytest_cache/
+*.db-shm
+*.db-wal

@@ -1,0 +1,378 @@
+"""SQLite 存取：WAL 模式、完整交易、版本衝突錯誤與操作紀錄。"""
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from . import clock
+
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_DB_PATH = BASE_DIR / "data" / "taisong.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS attachments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename    TEXT NOT NULL,
+    mime        TEXT NOT NULL,
+    data        BLOB NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_no        TEXT NOT NULL,
+    business_date   TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    version         INTEGER NOT NULL DEFAULT 1,
+    status          TEXT NOT NULL DEFAULT 'pending_verify' CHECK (status IN (
+                        'pending_verify', 'ready_dispatch', 'dispatched_unacked',
+                        'changed_notify', 'in_progress', 'completed', 'archived')),
+    customer        TEXT NOT NULL DEFAULT '',
+    origin          TEXT NOT NULL DEFAULT '',
+    destination     TEXT NOT NULL DEFAULT '',
+    ship_date       TEXT,
+    return_date     TEXT,
+    date_text       TEXT NOT NULL DEFAULT '',
+    fleet_type      TEXT NOT NULL DEFAULT '未指定',
+    stated_weight   REAL,
+    stated_pieces   REAL,
+    pallet_text     TEXT NOT NULL DEFAULT '',
+    note            TEXT NOT NULL DEFAULT '',
+    internal_note   TEXT NOT NULL DEFAULT '',
+    source          TEXT NOT NULL DEFAULT 'manual',
+    source_text     TEXT NOT NULL DEFAULT '',
+    attachment_id   INTEGER REFERENCES attachments(id),
+    guardrails_json TEXT NOT NULL DEFAULT '[]',
+    verified        INTEGER NOT NULL DEFAULT 0,
+    verified_by     TEXT NOT NULL DEFAULT '',
+    verified_at     TEXT,
+    post_1630       INTEGER NOT NULL DEFAULT 0,
+    post_1630_at    TEXT,
+    -- 1 代表已派出的司機還沒被告知最新內容；只有「標記已通知」能清除。
+    notify_pending  INTEGER NOT NULL DEFAULT 0,
+    -- LINE 群組有人回覆這張單的訊息：只亮提示，不動狀態與版本（不會造成改單衝突）。
+    line_reply_unread   INTEGER NOT NULL DEFAULT 0,
+    last_line_reply_at  TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    -- 單號每年會重複（#1201-001），所以唯一性以「日期＋流水號」為準。
+    UNIQUE (business_date, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_orders_updated ON orders(updated_at);
+
+CREATE TABLE IF NOT EXISTS order_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    line_no     INTEGER NOT NULL,
+    name        TEXT NOT NULL DEFAULT '',
+    quantity    REAL,
+    unit        TEXT NOT NULL DEFAULT '',
+    weight_kg   REAL,
+    pallet_text TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
+
+CREATE TABLE IF NOT EXISTS trips (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id            INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    seq                 INTEGER NOT NULL,
+    version             INTEGER NOT NULL DEFAULT 1,
+    leg_type            TEXT NOT NULL DEFAULT 'outbound'
+                            CHECK (leg_type IN ('outbound', 'return')),
+    truck_type          TEXT NOT NULL DEFAULT '',
+    fleet_type          TEXT NOT NULL DEFAULT '未指定',
+    executing_fleet     TEXT NOT NULL DEFAULT '',
+    trip_date           TEXT,
+    origin              TEXT NOT NULL DEFAULT '',
+    destination         TEXT NOT NULL DEFAULT '',
+    load_note           TEXT NOT NULL DEFAULT '',
+    driver              TEXT NOT NULL DEFAULT '',
+    standby_driver      TEXT NOT NULL DEFAULT '',
+    previous_driver     TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+                            'pending', 'dispatched', 'acked', 'in_transit', 'completed')),
+    dispatched_at       TEXT,
+    acked_at            TEXT,
+    handoff_status      TEXT NOT NULL DEFAULT 'none' CHECK (handoff_status IN (
+                            'none', 'handoff_pending_cancel_ack', 'released')),
+    handoff_reason      TEXT NOT NULL DEFAULT '',
+    handoff_started_at  TEXT,
+    cancel_ack_at       TEXT,
+    cancel_ack_by       TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    UNIQUE (order_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_trips_order ON trips(order_id);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    business_date   TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    captured_at     TEXT NOT NULL,
+    captured_by     TEXT NOT NULL,
+    order_count     INTEGER NOT NULL,
+    trip_count      INTEGER NOT NULL,
+    payload_json    TEXT NOT NULL,
+    UNIQUE (business_date, seq)
+);
+
+CREATE TABLE IF NOT EXISTS push_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    order_no    TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    message     TEXT NOT NULL,
+    dry_run     INTEGER NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN (
+                    'preview', 'not_configured', 'sent', 'failed')),
+    detail      TEXT NOT NULL DEFAULT '',
+    actor       TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER,
+    trip_id     INTEGER,
+    action      TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_order ON audit_logs(order_id);
+
+-- LINE 群組：新群組一律先「忽略（僅紀錄）」，內勤設定角色後才會進收件匣。
+CREATE TABLE IF NOT EXISTS line_groups (
+    group_id    TEXT PRIMARY KEY,
+    name        TEXT NOT NULL DEFAULT '',
+    role        TEXT NOT NULL DEFAULT 'ignored'
+                    CHECK (role IN ('ignored', '專車', '客戶', '大車', '小車')),
+    updated_at  TEXT NOT NULL
+);
+
+-- event_id 用 LINE 的 webhookEventId，重送的同一事件自然只會存一次。
+CREATE TABLE IF NOT EXISTS line_events (
+    event_id            TEXT PRIMARY KEY,
+    group_id            TEXT NOT NULL DEFAULT '',
+    user_id             TEXT NOT NULL DEFAULT '',
+    message_id          TEXT NOT NULL DEFAULT '',
+    quoted_message_id   TEXT NOT NULL DEFAULT '',
+    msg_type            TEXT NOT NULL DEFAULT 'text',
+    raw_text            TEXT NOT NULL DEFAULT '',
+    attachment_id       INTEGER REFERENCES attachments(id),
+    status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+                            'pending', 'converted', 'bound_order', 'reply_noted', 'ignored')),
+    linked_order_id     INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    note                TEXT NOT NULL DEFAULT '',
+    received_at         TEXT NOT NULL,
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_line_events_status ON line_events(status, received_at);
+CREATE INDEX IF NOT EXISTS idx_line_events_order ON line_events(linked_order_id);
+
+-- 哪一則 LINE 訊息屬於哪一張單：有人「回覆」這則訊息時，就知道是在講哪張單。
+CREATE TABLE IF NOT EXISTS order_line_messages (
+    message_id      TEXT PRIMARY KEY,
+    order_id        INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    bound_reason    TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_line_messages_order ON order_line_messages(order_id);
+"""
+
+
+class AppError(Exception):
+    """可預期的業務錯誤；main.py 會轉成 JSON，有 action 時由 transaction() 在復原後另外寫入操作紀錄。"""
+
+    status_code = 400
+    default_code = "bad_request"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "",
+        order_id: int | None = None,
+        trip_id: int | None = None,
+        actor: str = "",
+        action: str = "",
+        audit_detail: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code or self.default_code
+        self.order_id = order_id
+        self.trip_id = trip_id
+        self.actor = actor
+        self.action = action
+        self.audit_detail = audit_detail or message
+
+
+class NotFoundError(AppError):
+    status_code = 404
+    default_code = "not_found"
+
+
+class ForbiddenError(AppError):
+    status_code = 403
+    default_code = "forbidden"
+
+
+class ConflictError(AppError):
+    """HTTP 409：版本衝突，或目前狀態不允許這個動作。"""
+
+    status_code = 409
+    default_code = "conflict"
+
+
+class BackupFailedError(AppError):
+    status_code = 500
+    default_code = "BACKUP_FAILED"
+
+
+def db_path() -> Path:
+    return Path(os.environ.get("TAISONG_DB_PATH") or DEFAULT_DB_PATH)
+
+
+def connect() -> sqlite3.Connection:
+    # isolation_level=None：交易起訖全部由 transaction() 明確控制。
+    conn = sqlite3.connect(db_path(), timeout=10, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA synchronous = FULL")
+    return conn
+
+
+def init_db() -> None:
+    db_path().parent.mkdir(parents=True, exist_ok=True)
+    conn = connect()
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(SCHEMA)
+    finally:
+        conn.close()
+    _migrate()
+
+
+def _migrate() -> None:
+    """CREATE TABLE IF NOT EXISTS 不會替舊資料庫加欄位，需在此補上。"""
+    with transaction() as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+        if "notify_pending" not in columns:
+            conn.execute("ALTER TABLE orders ADD COLUMN notify_pending INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE orders SET notify_pending = 1 WHERE status = 'changed_notify'")
+        if "line_reply_unread" not in columns:
+            conn.execute("ALTER TABLE orders ADD COLUMN line_reply_unread INTEGER NOT NULL DEFAULT 0")
+        if "last_line_reply_at" not in columns:
+            conn.execute("ALTER TABLE orders ADD COLUMN last_line_reply_at TEXT")
+        trip_columns = {row["name"] for row in conn.execute("PRAGMA table_info(trips)")}
+        if "executing_fleet" not in trip_columns:
+            conn.execute("ALTER TABLE trips ADD COLUMN executing_fleet TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE trips SET executing_fleet = fleet_type WHERE fleet_type IN ('大車', '小車')")
+
+
+@contextmanager
+def transaction() -> Iterator[sqlite3.Connection]:
+    """一開始就取得寫入鎖，讀版本與寫入之間不會被別人插隊。"""
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException as exc:
+            conn.execute("ROLLBACK")
+            if isinstance(exc, AppError) and exc.action:
+                _audit_rejection(conn, exc)
+            raise
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+
+
+def _audit_rejection(conn: sqlite3.Connection, exc: AppError) -> None:
+    """業務資料已復原後，用獨立的短交易留下「拒絕操作」紀錄；寫入失敗不可蓋掉原本的錯誤。"""
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        audit(conn, exc.action, exc.actor, exc.audit_detail, exc.order_id, exc.trip_id)
+        conn.execute("COMMIT")
+    except sqlite3.Error:
+        logger.exception("無法寫入拒絕操作紀錄：%s", exc.action)
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+@contextmanager
+def reading() -> Iterator[sqlite3.Connection]:
+    """讀取用；同一個交易內看到的是同一份資料。"""
+    conn = connect()
+    try:
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.close()
+
+
+def rows(conn: sqlite3.Connection, sql: str, args: Any = ()) -> list[dict[str, Any]]:
+    return [dict(row) for row in conn.execute(sql, args).fetchall()]
+
+
+def one(conn: sqlite3.Connection, sql: str, args: Any = ()) -> dict[str, Any] | None:
+    row = conn.execute(sql, args).fetchone()
+    return dict(row) if row else None
+
+
+def insert(conn: sqlite3.Connection, table: str, values: dict[str, Any]) -> int:
+    # table 與欄位名稱一律來自程式內的固定字串，不接受使用者輸入。
+    columns = ", ".join(values)
+    marks = ", ".join("?" for _ in values)
+    cursor = conn.execute(
+        f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(values.values())
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def update(conn: sqlite3.Connection, table: str, row_id: int, values: dict[str, Any]) -> None:
+    assignments = ", ".join(f"{column} = ?" for column in values)
+    conn.execute(f"UPDATE {table} SET {assignments} WHERE id = ?", (*values.values(), row_id))
+
+
+def audit(
+    conn: sqlite3.Connection,
+    action: str,
+    actor: str,
+    detail: str = "",
+    order_id: int | None = None,
+    trip_id: int | None = None,
+) -> None:
+    insert(conn, "audit_logs", {
+        "order_id": order_id,
+        "trip_id": trip_id,
+        "action": action,
+        "actor": actor or "系統",
+        "detail": detail,
+        "created_at": clock.now_iso(),
+    })
+
+
+def backup() -> Path:
+    """用 SQLite 備份功能另存一份（WAL 模式下直接複製檔案可能不完整）。"""
+    folder = db_path().parent / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"before_reset_{clock._system_now():%Y%m%d_%H%M%S_%f}.db"
+    source, destination = connect(), sqlite3.connect(target)
+    try:
+        source.backup(destination)
+    finally:
+        destination.close()
+        source.close()
+    return target

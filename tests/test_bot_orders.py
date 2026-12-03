@@ -273,3 +273,29 @@ def test_api_accepts_new_order_fields_and_asus_role(isolated_db):
         ingest(text_event("e-asus-group", "你好", group="Casus-group"))
         res = client.patch("/api/line/groups/Casus-group", json={"role": "華碩"})
         assert res.status_code == 200 and res.json()["role"] == "華碩"
+
+
+# ---------------------------------------------------------------- 華碩日期順延
+@pytest.mark.parametrize(("defer", "expected"), [("是", "2026-12-14"), ("否", "2026-12-11")])
+def test_asus_text_order_defers_to_next_workday(isolated_db, monkeypatch, defer, expected):
+    set_role(GROUP, "華碩")
+    set_setting("華碩建單來源", "文字")
+    set_setting("華碩日期順延", defer)
+    # 2026/12/11 是週五 → 順延到下週一 12/14
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試經銷甲", pickup_date="2026/12/11", pickup_time="",
+                                             pickup_place="", delivery_place="", quantity="12才 3張"))])
+    ingest(text_event("e-asus-defer", "12/11 材積／簽單張數\n測試經銷甲 12才 3張"))
+    run_jobs()
+    [order] = orders()
+    assert order["ship_date"] == expected
+    assert json.loads(order["ai_original_json"])["ship_date"] == expected
+
+
+def test_next_workday_skips_weekend():
+    from datetime import date
+
+    from app import clock
+
+    assert clock.next_workday(date(2026, 12, 10)) == date(2026, 12, 11)  # 週四 → 週五
+    assert clock.next_workday(date(2026, 12, 11)) == date(2026, 12, 14)  # 週五 → 週一
+    assert clock.next_workday(date(2026, 12, 12)) == date(2026, 12, 14)  # 週六 → 週一

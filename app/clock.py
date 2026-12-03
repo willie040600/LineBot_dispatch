@@ -25,6 +25,14 @@ def today() -> date:
     return now().date()
 
 
+def next_workday(day: date) -> date:
+    """下一個工作日：至少往後一天，再跳過週六日（不含國定假日；同舊機器人 nextWorkday_）。"""
+    day += timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
+
+
 @contextmanager
 def at(value: str):
     """載入示範資料時，讓每個步驟帶有指定的時間。"""

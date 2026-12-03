@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from datetime import date
 from typing import Any
 
 from . import ai_jobs, bot_ai, clock, db, service, settings
@@ -38,6 +40,24 @@ def _number(pattern: re.Pattern[str], text: str) -> float | None:
         return float(match.group(1).replace(",", ""))
     except ValueError:  # 例如「1.2.3 kg」
         return None
+
+
+def fix_asus_date(conn: sqlite3.Connection, x: dict[str, Any], job: dict[str, Any]) -> None:
+    """華碩文字模式：彙總上的日期是結單日時（設定「華碩日期順延」＝是），取貨日改成下一個工作日。
+
+    同舊機器人 fixAsusDate_（程式碼.js:381-383），直接改 AI 那一筆的 pickup_date（仍是 YYYY/MM/DD）。
+    Task 10 的【異動】套用 AI 結果前也要呼叫。
+    """
+    if job["group_role"] != "華碩" or settings.get("華碩日期順延", conn) != "是":
+        return
+    match = _AI_DATE_RE.match(str(x.get("pickup_date") or "").strip())
+    if not match:
+        return  # 沒有日期或格式認不得：不動，交給護欄
+    try:
+        day = date(*map(int, match.groups()))
+    except ValueError:
+        return
+    x["pickup_date"] = f"{clock.next_workday(day):%Y/%m/%d}"
 
 
 def order_fields(x: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
@@ -79,6 +99,9 @@ def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
         auto_release = settings.get("核對模式", conn) == "自動放行"
         order_nos = []
         for x in trips:
+            # 先順延再存 ai_original_json：順延是設定決定的固定規則，不是 AI 讀錯；
+            # 原值也用順延後的日期，內勤核對時比的才是「機器人實際給的單」，正確率不會把順延算成 AI 的錯。
+            fix_asus_date(conn, x, job)
             fields = order_fields(x, job)
             data = {
                 **fields,

@@ -19,6 +19,8 @@
 * 處理程式正常回來、但工作還是 running（忘了 `finish_in`，或這筆沒有事要做），runner 會用空備註把它標成 done，
   所以工作不會一直卡在 running。
 * 工作的 `type` 沒有註冊處理程式，算一次失敗（「沒有對應的處理程式：<type>」）。
+* 失敗滿 3 次變 error 時，若這種工作登記了 `ON_ERROR[type]`，在標成 error 的同一個交易裡呼叫它做善後
+  （例如把等著這筆工作的 LINE 事件放進收件匣），它回傳的訊息一樣由 runner 在提交後送。
 
 `run_once()` 不會睡眠（測試直接呼叫它）；AI 不能用時的 30 秒退避與佇列空了的輪詢間隔都在執行緒迴圈裡，
 用 `threading.Event.wait` 等，所以 `stop()` 能立刻叫醒它。
@@ -44,6 +46,9 @@ STOP_JOIN_SECONDS = 5.0
 
 Handler = Callable[[dict], list[line_send.Outgoing]]
 HANDLERS: dict[str, Handler] = {}
+# 失敗滿 3 次變 error 時的善後（可選）：`hook(conn, job) -> 要發的 LINE 訊息`，在 `mark_failed` 的交易裡跑，不要自己送訊息
+ErrorHook = Callable[[sqlite3.Connection, dict], list[line_send.Outgoing]]
+ON_ERROR: dict[str, ErrorHook] = {}
 
 
 # ---------------------------------------------------------------- 佇列操作
@@ -91,17 +96,30 @@ def finish_in(conn: sqlite3.Connection, job_id: int, note: str) -> bool:
     return cursor.rowcount == 1
 
 
-def mark_failed(job_id: int, error: str) -> None:
-    """記一次失敗：attempts +1，滿 3 次變 error，否則放回 pending 等下一輪。只動還沒結案的工作（不會把 done 又翻回來重跑）。"""
+def mark_failed(job_id: int, error: str) -> list[line_send.Outgoing]:
+    """記一次失敗：attempts +1，滿 3 次變 error，否則放回 pending 等下一輪。只動還沒結案的工作（不會把 done 又翻回來重跑）。
+
+    變成 error 的那一刻，在同一個交易裡呼叫這種工作登記的 `ON_ERROR` 處理（例如把等著這筆工作的事件放進收件匣），
+    它回傳要發的 LINE 訊息，由呼叫端（runner）在交易提交之後送。沒有要發的、或還沒到 error 回空 list。
+    """
     now = clock.now_iso()
     with db.transaction() as conn:
-        conn.execute(
+        cursor = conn.execute(
             "UPDATE ai_jobs SET attempts = attempts + 1, error = ?, "
             "status = CASE WHEN attempts + 1 >= ? THEN 'error' ELSE 'pending' END, "
             "finished_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE finished_at END "
             "WHERE id = ? AND status IN ('pending', 'running')",
             (error[:ERROR_MAX_LENGTH], MAX_ATTEMPTS, MAX_ATTEMPTS, now, job_id),
         )
+        job = db.one(conn, "SELECT * FROM ai_jobs WHERE id = ?", (job_id,)) if cursor.rowcount == 1 else None
+        hook = ON_ERROR.get(job["type"]) if job and job["status"] == "error" else None
+        if hook is None or job is None:
+            return []
+        try:
+            return hook(conn, job) or []
+        except Exception:  # 善後出問題不能讓「標成 error」這件事也失敗
+            logger.exception("工作 #%s（%s）的失敗善後出錯", job_id, job["type"])
+            return []
 
 
 def release(job_id: int) -> None:
@@ -184,7 +202,7 @@ class AiJobRunner:
             return False
         handler = HANDLERS.get(job["type"])
         if handler is None:
-            mark_failed(job["id"], f"沒有對應的處理程式：{job['type']}")
+            self._deliver(job["id"], mark_failed(job["id"], f"沒有對應的處理程式：{job['type']}"))
             return True
         try:
             outgoing = handler(job)
@@ -195,11 +213,11 @@ class AiJobRunner:
             return False
         except ai_draft.AiBadOutput as exc:
             logger.warning("工作 #%s（%s）的 AI 輸出不能用：%s", job["id"], job["type"], exc)
-            mark_failed(job["id"], _describe(exc))
+            self._deliver(job["id"], mark_failed(job["id"], _describe(exc)))
             return True
         except Exception as exc:  # 處理程式的任何問題都不能讓執行緒死掉
             logger.exception("工作 #%s（%s）處理失敗", job["id"], job["type"])
-            mark_failed(job["id"], _describe(exc))
+            self._deliver(job["id"], mark_failed(job["id"], _describe(exc)))
             return True
         self._finish_if_still_running(job["id"])
         self._deliver(job["id"], outgoing)

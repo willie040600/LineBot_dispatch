@@ -245,7 +245,7 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
             return []  # 工作已被別條路徑結案，不重複套用
         if not results:
             if waiting:
-                _set_event_note(conn, job["event_id"], "異動（原訊息讀完後才套用）：AI 沒讀出內容")
+                _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：AI 沒讀出內容")
             return []
         done: list[str] = []
         skipped: list[str] = []
@@ -281,7 +281,7 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
             parts.append(f"AI 只讀出 {len(results)} 筆，其餘原單沒動")
         conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", ("；".join(parts), job["id"]))
         if waiting:
-            _set_event_note(conn, job["event_id"], "異動（原訊息讀完後才套用）：" + "；".join(parts))
+            _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：" + "；".join(parts))
     return outgoing
 
 
@@ -292,6 +292,34 @@ def _set_event_note(conn: sqlite3.Connection, event_id: str, note: str, status: 
         conn.execute("UPDATE line_events SET status = ?, note = ? WHERE event_id = ?", (status, note, event_id))
     else:
         conn.execute("UPDATE line_events SET note = ? WHERE event_id = ?", (note, event_id))
+
+
+def _set_waiting_result(conn: sqlite3.Connection, event_id: str, note: str) -> None:
+    """等原訊息讀完才套用的【異動】有結果了：備註換成結果。
+
+    它若先前因為 AI 讀取失敗被放進收件匣（pending，見 `_waiting_job_failed`）、人還沒處理，現在重試成功，
+    事件回到 auto，不再佔著收件匣；人已經處理過（converted、ignored…）的不動狀態。
+    """
+    conn.execute(
+        "UPDATE line_events SET note = ?, status = CASE WHEN status = 'pending' THEN 'auto' ELSE status END "
+        "WHERE event_id = ?", (note, event_id))
+
+
+def _waiting_job_failed(conn: sqlite3.Connection, job: dict[str, Any]) -> list[Outgoing]:
+    """`ai_jobs.ON_ERROR['change']`：排隊等原訊息讀完的【異動】，自己的 AI 讀取也失敗滿 3 次變 error。
+
+    事件備註不能停在「讀完後更新」讓人以為還在處理：改成失敗原因、放進收件匣（pending），並通知提醒對象，
+    跟找不到原單時一樣（`_park_in_inbox`）。一般的【異動】（單早就建好，`order_ids` 有值）維持原樣。
+    只動還在 auto 的事件：人已經處理過的不再翻動。
+    """
+    if _job_order_ids(job):
+        return []
+    label = "取消" if "【取消】" in job["text"] else "異動"
+    reason = f"{'AI 讀取' if label == '異動' else '處理'}失敗（{str(job['error'])[:80]}）"
+    note = f"{label}：{reason}，已放進收件匣請人工處理"
+    conn.execute("UPDATE line_events SET status = 'pending', note = ? WHERE event_id = ? AND status = 'auto'",
+                 (note, job["event_id"]))
+    return [Outgoing("notify", f"回覆原訊息寫的【{label}】沒有套用：{reason}。請到收件匣處理")]
 
 
 def _handle_waiting_change_job(job: dict[str, Any]) -> list[Outgoing]:
@@ -373,3 +401,4 @@ def _notices(order_no: str, x: dict[str, Any], fields: dict[str, Any], job: dict
 
 ai_jobs.HANDLERS["order"] = handle_order_job
 ai_jobs.HANDLERS["change"] = handle_change_job
+ai_jobs.ON_ERROR["change"] = _waiting_job_failed

@@ -383,6 +383,47 @@ def test_other_exceptions_also_count_and_are_truncated(isolated_db):
     assert row["error"].startswith("RuntimeError") and len(row["error"]) == ai_jobs.ERROR_MAX_LENGTH
 
 
+def test_on_error_hook_runs_only_when_the_job_reaches_error(isolated_db, monkeypatch):
+    # 失敗滿 3 次變 error 的那一刻才做善後（同一個交易裡），它回傳的訊息由 runner 在提交後送
+    monkeypatch.setattr(ai_jobs, "ON_ERROR", {})
+    ai_jobs.HANDLERS["order"] = _raising_handler(ai_draft.AiBadOutput("壞輸出"))
+    seen: list[tuple[str, str]] = []
+
+    def hook(conn, job):
+        seen.append((job["status"], job["error"]))
+        conn.execute("UPDATE ai_jobs SET result_note = '善後過了' WHERE id = ?", (job["id"],))
+        return [Outgoing("push", "AI 讀取失敗", to="Utest-user")]
+
+    ai_jobs.ON_ERROR["order"] = hook
+    job_id = _enqueue()
+    runner = ai_jobs.AiJobRunner()
+
+    runner.run_once()
+    runner.run_once()
+    assert seen == [] and line_send.list_outbox() == []  # 第 1、2 次失敗還會重試，不善後
+    runner.run_once()
+
+    assert seen == [("error", "AiBadOutput: 壞輸出")]
+    assert _row(job_id)["result_note"] == "善後過了"
+    assert [(o["kind"], o["text"]) for o in line_send.list_outbox()] == [("push", "AI 讀取失敗")]
+
+
+def test_on_error_hook_failure_does_not_block_marking_error(isolated_db, monkeypatch):
+    monkeypatch.setattr(ai_jobs, "ON_ERROR", {})
+    ai_jobs.HANDLERS["order"] = _raising_handler(ai_draft.AiBadOutput("壞輸出"))
+
+    def hook(conn, job):
+        raise RuntimeError("善後壞了")
+
+    ai_jobs.ON_ERROR["order"] = hook
+    job_id = _enqueue()
+    runner = ai_jobs.AiJobRunner()
+    for _ in range(3):
+        assert runner.run_once() is True
+
+    assert (_row(job_id)["status"], _row(job_id)["attempts"]) == ("error", 3)
+
+
 # ---------------------------------------------------------------- 背景執行緒
 def test_start_is_idempotent_and_stop_returns_promptly(isolated_db):
     runner = ai_jobs.AiJobRunner(idle_seconds=60.0, backoff_seconds=60.0)

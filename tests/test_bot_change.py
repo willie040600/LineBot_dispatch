@@ -332,6 +332,50 @@ def test_waiting_change_goes_to_inbox_when_order_job_fails(bot_db, monkeypatch, 
     assert label in push["text"] and "原訊息的 AI 讀單失敗" in push["text"]
 
 
+def test_waiting_change_whose_own_read_fails_goes_to_inbox(bot_db, monkeypatch):
+    # 原訊息讀成功，但【異動】自己的 AI 讀取連續失敗（變 error）：備註不能一直停在「讀完後更新」，要進收件匣並寫明原因
+    fake_ai(monkeypatch, [ai_result(ai_order(**ORIGINAL_READ)), *[ai_draft.AiBadOutput("壞輸出")] * 3])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    reply("e-change", CHANGE_TEXT)
+    assert "讀完後更新" in event_row("e-change")["note"]
+    run_jobs()
+
+    [order] = all_orders()
+    assert order["version"] == 1 and order["delivery_time"] == ""  # 異動沒套用
+    assert [j["status"] for j in jobs()] == ["done", "error"]
+    row = event_row("e-change")
+    assert row["status"] == "pending"
+    assert "讀完後更新" not in row["note"]
+    assert "異動：AI 讀取失敗" in row["note"] and "壞輸出" in row["note"] and "收件匣" in row["note"]
+    assert "e-change" in [e["event_id"] for e in line_ingest.list_inbox()["events"]]
+    [push] = [m for m in outbox() if m["kind"] == "push"]  # 另外通知提醒對象，免得沒人看收件匣
+    assert "異動" in push["text"] and "AI 讀取失敗" in push["text"]
+
+    # 內勤按重試、這次讀成功：異動套用，事件回到 auto（不再佔著收件匣），備註寫結果
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+    ai_jobs.retry(jobs()[1]["id"])
+    run_jobs()
+    assert get_order(order["id"])["delivery_time"] == "15:00前"
+    row = event_row("e-change")
+    assert row["status"] == "auto" and order["order_no"] in row["note"]
+    assert "e-change" not in [e["event_id"] for e in line_ingest.list_inbox()["events"]]
+
+
+def test_waiting_change_event_handled_by_staff_is_not_reopened_by_retry(bot_db, monkeypatch):
+    # 失敗進了收件匣、人已經處理掉（略過）：之後重試成功也不能把事件又翻回 auto
+    fake_ai(monkeypatch, [ai_result(ai_order(**ORIGINAL_READ)), *[ai_draft.AiBadOutput("壞輸出")] * 3])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+    with db.transaction() as conn:
+        conn.execute("UPDATE line_events SET status = 'ignored' WHERE event_id = 'e-change'")
+
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+    ai_jobs.retry(jobs()[1]["id"])
+    run_jobs()
+    assert event_row("e-change")["status"] == "ignored"
+
+
 def test_waiting_cancel_goes_to_inbox_when_no_order_was_read(bot_db, monkeypatch):
     fake_ai(monkeypatch, [ai_result()])  # AI 判斷這則不是叫車
     ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))

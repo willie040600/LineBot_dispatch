@@ -13,3 +13,6 @@ __pycache__/
 .pytest_cache/
 *.db-shm
 *.db-wal
+
+# wrangler 本機快取
+relay/.wrangler/

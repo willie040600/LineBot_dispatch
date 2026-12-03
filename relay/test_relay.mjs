@@ -141,6 +141,13 @@ test("POST /line 空事件（LINE 驗證網址）→ 200", async () => {
   assert.equal(env.INBOX_DB.rows.size, 0);
 });
 
+test("POST /line CHANNEL_SECRET 前後多了空白或換行（貼上時常見）→ 照樣驗證通過", async () => {
+  const env = makeEnv({ CHANNEL_SECRET: `  ${SECRET}\r\n` });
+  const res = await postLine(env, [lineEvent("01JTRIM")]);
+  assert.equal(res.status, 200);
+  assert.equal(env.INBOX_DB.rows.size, 1);
+});
+
 test("POST /line 簽章錯誤或缺少 → 401，且不寫入", async () => {
   const env = makeEnv();
   assert.equal((await postLine(env, [lineEvent("01JBAD")], { signature: "bm90LXZhbGlk" })).status, 401);

@@ -10,4 +10,4 @@ compatibility_date = "2026-11-01"
 [[d1_databases]]
 binding = "INBOX_DB"
 database_name = "taisong-line-inbox"
-database_id = "REPLACE_WITH_YOUR_D1_ID"
+database_id = "9ae06169-f56d-46d1-8a5d-b7e21992605d"

@@ -72,11 +72,13 @@ async function eventId(event) {
 }
 
 async function handleLine(request, env, ctx) {
-  if (!env.CHANNEL_SECRET) return text("relay not configured", 500);
+  // 貼上祕密時常多帶空白或換行（舊中繼站也是先 trim 再比對）。
+  const secret = (env.CHANNEL_SECRET || "").trim();
+  if (!secret) return text("relay not configured", 500);
   const signature = request.headers.get("x-line-signature") || "";
   const rawBody = await request.arrayBuffer();
   if (!signature) return text("missing signature", 401);
-  const expected = await lineSignature(env.CHANNEL_SECRET, rawBody);
+  const expected = await lineSignature(secret, rawBody);
   if (!(await safeEqual(signature, expected))) return text("bad signature", 401);
 
   let parsed;

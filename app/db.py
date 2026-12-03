@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS orders (
     version         INTEGER NOT NULL DEFAULT 1,
     status          TEXT NOT NULL DEFAULT 'pending_verify' CHECK (status IN (
                         'pending_verify', 'ready_dispatch', 'dispatched_unacked',
-                        'changed_notify', 'in_progress', 'completed', 'archived')),
+                        'changed_notify', 'in_progress', 'completed', 'archived', 'cancelled')),
     customer        TEXT NOT NULL DEFAULT '',
     origin          TEXT NOT NULL DEFAULT '',
     destination     TEXT NOT NULL DEFAULT '',
@@ -60,6 +60,23 @@ CREATE TABLE IF NOT EXISTS orders (
     -- LINE 群組有人回覆這張單的訊息：只亮提示，不動狀態與版本（不會造成改單衝突）。
     line_reply_unread   INTEGER NOT NULL DEFAULT 0,
     last_line_reply_at  TEXT,
+    -- 以下是併入 LINE 機器人後的欄位：取貨／送達時間、貨量原文、急單、缺漏欄位與訊息來源。
+    pickup_time     TEXT NOT NULL DEFAULT '',
+    delivery_date   TEXT,
+    delivery_time   TEXT NOT NULL DEFAULT '',
+    quantity_text   TEXT NOT NULL DEFAULT '',
+    urgent          INTEGER NOT NULL DEFAULT 0,
+    missing_fields  TEXT NOT NULL DEFAULT '',
+    source_group_role   TEXT NOT NULL DEFAULT '',
+    source_message_id   TEXT NOT NULL DEFAULT '',
+    source_user_id      TEXT NOT NULL DEFAULT '',
+    -- 這張單是誰建的：ai（機器人讀訊息）／excel（匯入）／manual（內勤手建）。
+    created_by      TEXT NOT NULL DEFAULT 'manual',
+    -- AI 第一次讀出來的內容；內勤改過之後拿來算 AI 讀單正確率。
+    ai_original_json    TEXT NOT NULL DEFAULT '',
+    -- dispatched_unverified：派車時這張單還沒核對（黃燈警示）；red_dispatch_notified：紅燈單被派車的提醒已推播過一次。
+    dispatched_unverified   INTEGER NOT NULL DEFAULT 0,
+    red_dispatch_notified   INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     -- 單號每年會重複（#1201-001），所以唯一性以「日期＋流水號」為準。
@@ -67,6 +84,7 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_updated ON orders(updated_at);
+CREATE INDEX IF NOT EXISTS idx_orders_source_msg ON orders(source_message_id);
 
 CREATE TABLE IF NOT EXISTS order_items (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,6 +126,11 @@ CREATE TABLE IF NOT EXISTS trips (
     handoff_started_at  TEXT,
     cancel_ack_at       TEXT,
     cancel_ack_by       TEXT NOT NULL DEFAULT '',
+    -- 派車來源：line（司機在群組回報接單）／board（內勤在看板派）。
+    assigned_by         TEXT NOT NULL DEFAULT 'board',
+    dispatch_message_id TEXT NOT NULL DEFAULT '',
+    reassigned_via_line INTEGER NOT NULL DEFAULT 0,
+    completed_at        TEXT,
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     UNIQUE (order_id, seq)
@@ -156,7 +179,7 @@ CREATE TABLE IF NOT EXISTS line_groups (
     group_id    TEXT PRIMARY KEY,
     name        TEXT NOT NULL DEFAULT '',
     role        TEXT NOT NULL DEFAULT 'ignored'
-                    CHECK (role IN ('ignored', '專車', '客戶', '大車', '小車')),
+                    CHECK (role IN ('ignored', '專車', '客戶', '大車', '小車', '華碩')),
     updated_at  TEXT NOT NULL
 );
 
@@ -171,7 +194,7 @@ CREATE TABLE IF NOT EXISTS line_events (
     raw_text            TEXT NOT NULL DEFAULT '',
     attachment_id       INTEGER REFERENCES attachments(id),
     status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
-                            'pending', 'converted', 'bound_order', 'reply_noted', 'ignored')),
+                            'pending', 'converted', 'bound_order', 'reply_noted', 'ignored', 'auto')),
     linked_order_id     INTEGER REFERENCES orders(id) ON DELETE SET NULL,
     note                TEXT NOT NULL DEFAULT '',
     received_at         TEXT NOT NULL,
@@ -188,6 +211,88 @@ CREATE TABLE IF NOT EXISTS order_line_messages (
     created_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_order_line_messages_order ON order_line_messages(order_id);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+-- 司機名單：LINE 群組裡的人名、別名與 userId 對照，以及最近一次「空車」回報。
+CREATE TABLE IF NOT EXISTS drivers (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL UNIQUE,
+    aliases           TEXT NOT NULL DEFAULT '',
+    line_user_id      TEXT NOT NULL DEFAULT '',
+    fleet             TEXT NOT NULL DEFAULT '',
+    area              TEXT NOT NULL DEFAULT '',
+    last_empty_at     TEXT,
+    last_report_text  TEXT NOT NULL DEFAULT '',
+    active            INTEGER NOT NULL DEFAULT 1,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+-- AI 工作佇列：同一個 LINE 事件、同一種工作只會排一次。
+CREATE TABLE IF NOT EXISTS ai_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('order','dispatch','change')),
+    group_role TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
+    user_id TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    order_ids TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','error')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    result_note TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE(event_id, type)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_jobs_status ON ai_jobs(status, id);
+
+-- 機器人要發出的 LINE 訊息一律先記一筆（靜音、沒設定、過期略過也都留下紀錄）。
+CREATE TABLE IF NOT EXISTS line_outbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    target      TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN (
+                    'muted', 'sent', 'failed', 'stale_skipped', 'not_configured')),
+    detail      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+-- 內勤核對 AI 讀出的單或派車時，記下改了哪些欄位，用來算正確率。
+CREATE TABLE IF NOT EXISTS ai_reviews (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind            TEXT NOT NULL CHECK (kind IN ('order', 'dispatch')),
+    order_id        INTEGER,
+    trip_id         INTEGER,
+    changed_fields  TEXT NOT NULL DEFAULT '',
+    after_dispatch  INTEGER NOT NULL DEFAULT 0,
+    actor           TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_summaries (
+    date        TEXT PRIMARY KEY,
+    total       INTEGER,
+    big         INTEGER,
+    small       INTEGER,
+    unassigned  INTEGER,
+    by_driver   TEXT,
+    created_at  TEXT
+);
+
+-- 排程工作每天只跑一次：記下各工作最後一次執行的日期。
+CREATE TABLE IF NOT EXISTS scheduler_runs (
+    name           TEXT PRIMARY KEY,
+    last_run_date  TEXT NOT NULL
+);
 """
 
 

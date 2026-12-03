@@ -11,10 +11,10 @@
   failed         缺收件對象／回覆權杖、LINE 回 4xx/5xx 或連不上
 `deliver` 不會因為網路或 LINE 的問題丟出例外，錯誤只記在 `detail`。
 
-連不上 LINE（DNS 查不到、連線失敗、連線逾時）會再試最多 2 次，各等 1 秒、3 秒（`RETRY_WAITS`）；
+連不上 LINE（DNS 查不到、連線失敗、連線逾時）會再試最多 4 次，各等 1、3、6、10 秒（`RETRY_WAITS`，最多等 20 秒）；
 一則訊息只留一列紀錄，是最後的結果，重試過幾次寫在 `detail`。只重試「請求根本沒送到 LINE」的錯：
 LINE 回了任何 HTTP 狀態、或送出後等回應逾時，都不重試（可能已經發出去，重試會發兩次）。
-回覆的權杖約 50 秒內有效，重試等完會超過就不再試。查名稱（GET，沒有副作用）連 ReadTimeout 也會再試。
+回覆的權杖約 50 秒內有效，重試等完會超過就不再試（推播、查名稱用完整的時程）。查名稱（GET，沒有副作用）連 ReadTimeout 也會再試。
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ API_BASE = "https://api.line.me"
 REPLY_MAX_AGE_SECONDS = 50  # 事件收到超過這麼久（例：電腦剛開機補拉）就不回覆
 MAX_TEXT_LENGTH = 4900  # LINE 單則文字上限 5000，留點餘裕（同看板 dispatch_one_way_push）
 _TIMEOUT_SECONDS = 10.0
-RETRY_WAITS = (1.0, 3.0)  # 連不上 LINE 時最多再試 2 次：第一次等 1 秒、第二次等 3 秒
+RETRY_WAITS = (1.0, 3.0, 6.0, 10.0)  # 連不上 LINE 時最多再試 4 次，各等 1、3、6、10 秒（這台電腦的 DNS 斷線有時超過 4 秒）
 _sleep = time.sleep  # 測試換成不睡的假函式，不然每次都真的等
 _RETRY_KEY = "retry"  # `_post` 失敗時的 body 標記：這個錯可以安全重試（見 `_safe_to_retry`）
 _TOKEN_EXPIRED_KEY = "token_expired"  # `_send` 標記：回覆權杖快失效了，沒有試滿

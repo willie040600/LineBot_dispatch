@@ -266,16 +266,32 @@ def test_connect_errors_are_retried_and_outbox_records_the_final_outcome(isolate
     assert row["status"] == "sent" and "重試 2 次" in row["detail"]
 
 
-def test_connect_errors_three_times_in_a_row_fail_after_two_retries(isolated_db, monkeypatch):
+def test_retry_schedule_is_1_3_6_10_seconds(isolated_db):
+    assert line_send.RETRY_WAITS == (1.0, 3.0, 6.0, 10.0)  # 這台電腦的 DNS 斷線有時超過 4 秒：最多再試 4 次、等 20 秒
+
+
+def test_connect_errors_every_time_fail_after_four_retries(isolated_db, monkeypatch):
     _enable(monkeypatch)
-    seen, waits = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 3)
+    seen, waits = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 6)  # 多備一個：第 6 次不該發生
 
     line_send.deliver([Outgoing("push", "hi", to="U1")])
 
-    assert len(seen) == 3 and waits == [1.0, 3.0]  # 第一次加上最多再試 2 次，不會一直試
+    assert len(seen) == 5 and waits == [1.0, 3.0, 6.0, 10.0]  # 第一次加上最多再試 4 次，不會一直試
     [row] = _outbox()
     assert row["status"] == "failed"
-    assert "連線失敗" in row["detail"] and "getaddrinfo" in row["detail"] and "重試 2 次" in row["detail"]
+    assert "連線失敗" in row["detail"] and "getaddrinfo" in row["detail"] and "重試 4 次" in row["detail"]
+
+
+def test_dns_outage_longer_than_four_seconds_is_ridden_out(isolated_db, monkeypatch):
+    # 試跑：「收到，更新中」的回覆因為 DNS 斷了幾秒，重試 2 次（4 秒）還是失敗。現在斷 9 秒（1+3+6 = 10 秒內恢復）也送得出去
+    _enable(monkeypatch)
+    seen, waits = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 3 + [200])
+
+    line_send.deliver([Outgoing("reply", "收到，#1203-005 更新中", reply_token="rt-1", event_ms=_now_ms() - 2_000)])
+
+    assert len(seen) == 4 and waits == [1.0, 3.0, 6.0]
+    [row] = _outbox()
+    assert row["status"] == "sent" and "重試 3 次" in row["detail"]
 
 
 def test_connect_timeout_is_retried(isolated_db, monkeypatch):
@@ -335,12 +351,23 @@ def test_reply_stops_retrying_when_the_token_would_be_too_old(isolated_db, monke
     assert row["status"] == "failed" and "連線失敗" in row["detail"] and "重試 1 次" in row["detail"]
     assert "回覆權杖" in row["detail"]  # 說明為什麼沒有試滿
 
-    # 已經超過上限的回覆照舊直接略過（不送也不重試）
+    # 回覆的權杖還剩比較久：照 1、3、6 秒重試到第 4 次（38 → 39 → 42 → 48 秒），再等 10 秒會是 58 秒，就不等了
     seen.clear()
+    waits.clear()
+    seen_more, _ = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 6)
+    with clock.at("2026-12-03T10:02:00"):
+        monkeypatch.setattr(line_send, "_sleep", sleep_and_advance)
+        line_send.deliver([Outgoing("reply", "hi", reply_token="rt-3", event_ms=_now_ms() - 38_000)])
+    assert len(seen_more) == 4 and waits == [1.0, 3.0, 6.0]
+    row = _outbox()[-1]
+    assert row["status"] == "failed" and "已重試 3 次" in row["detail"] and "回覆權杖" in row["detail"]
+
+    # 已經超過上限的回覆照舊直接略過（不送也不重試）
+    seen_more.clear()
     with clock.at("2026-12-03T10:05:00"):
         stale_ms = _now_ms() - (line_send.REPLY_MAX_AGE_SECONDS + 1) * 1000
         line_send.deliver([Outgoing("reply", "太晚", reply_token="rt-2", event_ms=stale_ms)])
-    assert seen == [] and _outbox()[-1]["status"] == "stale_skipped"
+    assert seen_more == [] and _outbox()[-1]["status"] == "stale_skipped"
 
 
 def test_name_lookup_retries_connect_errors_and_read_timeouts(isolated_db, monkeypatch):
@@ -351,9 +378,9 @@ def test_name_lookup_retries_connect_errors_and_read_timeouts(isolated_db, monke
     assert len(seen) == 3 and waits == [1.0, 3.0]
     assert [r.method for r in seen] == ["GET"] * 3
 
-    seen2, waits2 = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 3)
-    assert line_send.group_name("Cg1") == ""  # 試滿還是連不上：回空字串，不丟例外
-    assert len(seen2) == 3 and waits2 == [1.0, 3.0]
+    seen2, waits2 = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 6)
+    assert line_send.group_name("Cg1") == ""  # 試滿還是連不上：回空字串，不丟例外；查名稱用完整的重試時程
+    assert len(seen2) == 5 and waits2 == [1.0, 3.0, 6.0, 10.0]
 
     seen3, waits3 = _fake_line(monkeypatch, [404, 200])
     assert line_send.member_name("Cg1", "U1") == ""  # 對方回了話（404）就不再試

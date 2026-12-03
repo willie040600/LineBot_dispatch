@@ -9,7 +9,9 @@
   driver_done／driver_ack（Task 11）、asus_excel／forwarded_excel（Task 12）。
 
 change／cancel（F7，回覆原訊息寫【異動】或【取消】）排在最前面，任何群組、任何角色都先看這條，
-也早於看板原本的「回覆提示」（reply_noted）：LINE 上有人說要取消或異動，就一定要記下來。
+也早於看板原本的「回覆提示」（reply_noted）：找得到原訊息建的單就一定照辦。
+找不到原單（例如回覆的是還沒轉單的照片、或看板貼出去的訊息）就不算 F7，`route` 回 None，
+交回看板原本的規則（回覆提示亮燈、進收件匣），訊息不會被悄悄吞掉。
 """
 from __future__ import annotations
 
@@ -60,8 +62,9 @@ def route(conn: sqlite3.Connection, n: dict[str, Any], role: str) -> Decision | 
     is_excel = n["msg_type"] == "file" and bool(_EXCEL_RE.search(n["file_name"]))
 
     if _CHANGE_RE.search(text) and n["quoted_message_id"]:
-        # F7：兩個詞都寫了就當取消（同舊機器人，先看【取消】）。
-        # 原訊息建了哪些單到 execute 才查；查不到就只留紀錄，不建工作、不回覆。
+        # F7：兩個詞都寫了就當取消（同舊機器人，先看【取消】）。查不到原單就不是 F7，交回看板原本的規則。
+        if not _orders_by_source(conn, n["quoted_message_id"]):
+            return None
         return Decision("cancel", "取消：回覆原訊息") if "【取消】" in text else Decision("change", "異動：回覆原訊息")
 
     if role in ("華碩", "專車"):
@@ -130,7 +133,7 @@ def _execute_change(conn: sqlite3.Connection, n: dict[str, Any], kind: str) -> t
 
     label = "取消" if kind == "cancel" else "異動"
     orders = bot_apply.orders_by_source(conn, n["quoted_message_id"])
-    if not orders:
+    if not orders:  # route 判斷時找得到、同一個交易裡不會變；萬一沒有就只留紀錄
         return f"{label}：找不到原單", []
     role = _group_role(conn, n["group_id"])
     quiet = role == "華碩"
@@ -155,6 +158,12 @@ def _execute_change(conn: sqlite3.Connection, n: dict[str, Any], kind: str) -> t
     if job_id is None:
         return f"異動 {order_nos}（這則訊息的 AI 工作已經排過）", []
     return f"異動 {order_nos}，已排進 AI 讀取", ([] if quiet else _reply(n, f"收到，{order_nos} 更新中"))
+
+
+def _orders_by_source(conn: sqlite3.Connection, message_id: str) -> list[dict[str, Any]]:
+    from . import bot_apply  # 理由同 _execute_change：頂端 import 會繞成圈
+
+    return bot_apply.orders_by_source(conn, message_id)
 
 
 def _dispatch_reply(text: str) -> str:

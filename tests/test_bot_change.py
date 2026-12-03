@@ -184,9 +184,8 @@ def test_cancel_skips_completed_and_already_cancelled(bot_db):
     assert get_order(done["id"])["status"] == "completed"
     assert len([m for m in outbox() if m["kind"] == "reply"]) == 1
 
-    # 連已結案的都沒有了才是真的找不到
-    reply("e-cancel-3", "【取消】", quoted="m-nothing")
-    assert event_row("e-cancel-3")["note"] == "取消：找不到原單"
+    # 回覆的訊息根本沒建過單：不是 F7，交回看板原本的規則（專車群的文字 → 收件匣）
+    assert reply("e-cancel-3", "【取消】", quoted="m-nothing")["pending"] == 1
 
 
 def test_cancel_only_completed_orders_changes_nothing(bot_db):
@@ -221,31 +220,52 @@ def test_cancel_wins_when_both_words_present(bot_db):
     assert jobs() == []
 
 
-# ---------------------------------------------------------------- 找不到原單
+# ---------------------------------------------------------------- 找不到原單 → 交回看板原本的規則
 def test_change_without_original_logged_only(bot_db):
-    make_orders(1)  # 有單，但不是被回覆的那則訊息建的
+    """被回覆的訊息沒建過單：不排工作、不回覆、不取消任何單，訊息照看板原本的規則進收件匣（不會被吞掉）。"""
+    [order] = make_orders(1)  # 有單，但不是被回覆的那則訊息建的
     result = reply("e-change", CHANGE_TEXT, quoted="m-unrelated")
-    assert result["auto"] == 1
-    assert event_row("e-change")["note"] == "異動：找不到原單"
+    assert result["pending"] == 1 and result["auto"] == 0
+    assert event_row("e-change")["status"] == "pending"
     assert jobs() == [] and outbox() == []
 
     reply("e-cancel", "【取消】", quoted="m-unrelated")
-    assert event_row("e-cancel")["note"] == "取消：找不到原單"
+    assert event_row("e-cancel")["status"] == "pending"
     assert jobs() == [] and outbox() == []
+    assert get_order(order["id"])["status"] != "cancelled"
+
+    # 還沒設定角色的群組：照看板原本的規則只留紀錄
+    set_role(GROUP, "ignored")
+    reply("e-cancel-2", "【取消】", quoted="m-unrelated")
+    assert event_row("e-cancel-2")["status"] == "ignored"
 
 
 def test_change_rule_runs_before_reply_noted(bot_db):
-    """回覆看板貼出去的訊息並寫【取消】：先當 F7 處理（找不到原單只記錄），不是「回覆提示」。"""
+    """原訊息建了單時，F7 先於看板的「回覆提示」：照辦（取消），不是只亮 line_reply_unread。"""
+    [order] = make_orders(1)
+    with db.transaction() as conn:  # 這則訊息同時也綁在這張單上（看板的回覆提示會認得它）
+        conn.execute(
+            "INSERT INTO order_line_messages (message_id, order_id, bound_reason, created_at) "
+            "VALUES ('m-orig', ?, 'reply', '2026-12-03T10:00:00')", (order["id"],))
+    result = reply("e-cancel", "【取消】")
+    assert result["auto"] == 1 and result["reply_noted"] == 0
+    after = get_order(order["id"])
+    assert after["status"] == "cancelled" and after["line_reply_unread"] == 0
+
+
+def test_change_without_original_falls_back_to_reply_noted(bot_db):
+    """回覆看板貼出去（綁定）的訊息寫【取消】：不是任何單的來源訊息 → 看板原本的回覆提示照常亮燈。"""
     [order] = make_orders(1, msg_id="")  # 不是 LINE 訊息建的單
     with db.transaction() as conn:
         conn.execute(
             "INSERT INTO order_line_messages (message_id, order_id, bound_reason, created_at) "
             "VALUES ('m-board', ?, 'echo', '2026-12-03T10:00:00')", (order["id"],))
     result = reply("e-cancel", "【取消】", quoted="m-board")
-    assert result["auto"] == 1 and result["reply_noted"] == 0
-    assert event_row("e-cancel")["note"] == "取消：找不到原單"
+    assert result["reply_noted"] == 1 and result["auto"] == 0
     after = get_order(order["id"])
-    assert after["status"] != "cancelled" and after["line_reply_unread"] == 0
+    assert after["status"] != "cancelled" and after["line_reply_unread"] == 1
+    assert event_row("e-cancel")["status"] == "reply_noted"
+    assert jobs() == [] and outbox() == []
 
 
 def test_plain_reply_without_keyword_is_still_reply_noted(bot_db):
@@ -256,6 +276,40 @@ def test_plain_reply_without_keyword_is_still_reply_noted(bot_db):
             "VALUES ('m-board', ?, 'echo', '2026-12-03T10:00:00')", (order["id"],))
     result = reply("e-plain", "好的", quoted="m-board")
     assert result["reply_noted"] == 1
+
+
+def inbox_image_converted_to_order(eid: str = "e-img", msg_id: str = "m-img") -> dict:
+    """客戶在專車群貼一張照片 → 進收件匣 → 內勤轉成一張單（單上沒有 source_message_id，靠轉單綁定認得原訊息）。"""
+    image = text_event(eid, "", msg_id=msg_id)
+    image["message"] = {"id": msg_id, "type": "image", "contentProvider": {"type": "line"}}
+    assert ingest(image)["pending"] == 1
+    [order] = make_orders(1, msg_id="")
+    line_ingest.mark_event_converted(eid, order["id"])
+    return order
+
+
+def test_cancel_reply_to_inbox_image_cancels_converted_order(bot_db):
+    order = inbox_image_converted_to_order()
+
+    result = reply("e-cancel", "【取消】", quoted="m-img")
+
+    assert result["auto"] == 1 and result["reply_noted"] == 0
+    after = get_order(order["id"])
+    assert after["status"] == "cancelled" and after["version"] == order["version"] + 1
+    [msg] = [m for m in outbox() if m["kind"] == "reply"]
+    assert msg["text"] == f"已取消 {order['order_no']}"
+    assert order["order_no"] in event_row("e-cancel")["note"]
+
+
+def test_change_reply_to_inbox_image_enqueues_job_for_converted_order(bot_db, monkeypatch):
+    order = inbox_image_converted_to_order()
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+
+    reply("e-change", CHANGE_TEXT, quoted="m-img")
+    [job] = jobs()
+    assert (job["type"], job["order_ids"]) == ("change", str(order["id"]))
+    run_jobs()
+    assert get_order(order["id"])["delivery_time"] == "15:00前"
 
 
 # ---------------------------------------------------------------- 【異動】
@@ -455,6 +509,65 @@ def test_change_wins_over_stale_board_edit(bot_db, monkeypatch):
     assert (final["delivery_time"], final["note"], final["version"]) == ("15:00前", "", 2)
 
 
+def test_cancel_after_1630_snapshot_is_flagged(bot_db):
+    [order] = make_orders(1)
+    assert get_order(order["id"])["post_1630"] == 0
+    service.capture_1630_snapshot()
+
+    reply("e-cancel", "【取消】")
+
+    after = get_order(order["id"])
+    assert after["status"] == "cancelled" and after["post_1630"] == 1 and after["post_1630_at"]
+    [log] = [a for a in audits(order["id"]) if a["action"] == "line_cancel"]
+    assert "16:30 後異動" in log["detail"]
+
+
+def test_cancel_before_1630_snapshot_is_not_flagged(bot_db):
+    [order] = make_orders(1)
+    reply("e-cancel", "【取消】")
+    assert get_order(order["id"])["post_1630"] == 0
+
+
+def test_change_quantity_rederives_pieces_and_weight(bot_db, monkeypatch):
+    """貨量原文換了，件數／重量一起重算；新文字讀不出來的就清空，不留舊數字給護欄比。"""
+    fake_ai(monkeypatch, [ai_result(ai_order(quantity="10 板"))])
+    [order] = make_orders(1)  # 4 件／9,495 KG
+    assert (order["stated_pieces"], order["stated_weight"]) == (4, 9495)
+
+    reply("e-change", "【異動】貨量改 10 板")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["quantity_text"] == "10 板"
+    assert (after["stated_pieces"], after["stated_weight"]) == (10, None)  # 重量讀不出來 → 清空，不是留著 9495
+    [log] = [a for a in audits(order["id"]) if a["action"] == "line_change"]
+    assert "貨量" in log["detail"] and "件數" in log["detail"] and "重量" in log["detail"]
+
+
+def test_change_without_quantity_keeps_pieces_and_weight(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
+    [order] = make_orders(1)
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+    after = get_order(order["id"])
+    assert (after["quantity_text"], after["stated_pieces"], after["stated_weight"]) == (
+        "4 件／9,495 KG", 4, 9495)
+
+
+def test_change_names_missing_order_in_result_note(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"), ai_order(delivery_time="16:00前"))])
+    first, second = make_orders(2)
+    reply("e-change", CHANGE_TEXT_TWO)  # 先排好工作
+    with db.transaction() as conn:  # 排隊期間第二張單被刪掉了
+        conn.execute("DELETE FROM orders WHERE id = ?", (second["id"],))
+
+    run_jobs()
+
+    assert get_order(first["id"])["delivery_time"] == "15:00前"
+    note = jobs()[0]["result_note"]
+    assert first["order_no"] in note and f"#{second['id']}（找不到，沒動）" in note
+
+
 # ---------------------------------------------------------------- service.update_order_in
 def test_update_order_in_ignores_version_and_skips_closed_check(isolated_db):
     [order] = make_orders(1)
@@ -488,6 +601,27 @@ def test_orders_by_source(isolated_db):
     with db.reading() as conn:
         assert [o["id"] for o in bot_apply.orders_by_source(conn, "m-orig")] == [first["id"]]
         assert bot_apply.orders_by_source(conn, "") == []  # 手動建的單 source_message_id 是空的，不能被空字串配到
+
+
+def test_orders_by_source_includes_converted_orders_once_and_in_id_order(isolated_db):
+    [from_source] = make_orders(1)  # source_message_id = m-orig
+    [converted] = make_orders(1, msg_id="")  # 轉單綁定到 m-orig
+    [both] = make_orders(1, msg_id="m-dup")  # 來源訊息與轉單綁定是同一則
+    [echoed] = make_orders(1, msg_id="")  # 只是看板貼出去的訊息綁著
+    [gone] = make_orders(1, msg_id="")  # 轉單綁定，但已經取消
+    bindings = [("m-orig", converted, "converted"), ("m-dup", both, "converted"),
+                ("m-echo", echoed, "echo"), ("m-gone", gone, "converted")]
+    with db.transaction() as conn:
+        for message_id, order, reason in bindings:
+            conn.execute("INSERT INTO order_line_messages (message_id, order_id, bound_reason, created_at) "
+                         "VALUES (?, ?, ?, '2026-12-03T10:00:00')", (message_id, order["id"], reason))
+        conn.execute("UPDATE orders SET status = 'cancelled' WHERE id = ?", (gone["id"],))
+    with db.reading() as conn:
+        found = lambda message_id: [o["id"] for o in bot_apply.orders_by_source(conn, message_id)]  # noqa: E731
+        assert found("m-orig") == [from_source["id"], converted["id"]]
+        assert found("m-dup") == [both["id"]]  # 同一張單只出現一次
+        assert found("m-echo") == []  # 'echo' 不是它建的單
+        assert found("m-gone") == []  # 取消過的不算
 
 
 # ---------------------------------------------------------------- 取消的單不進報表（Task 9 帶過來的）

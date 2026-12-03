@@ -26,6 +26,8 @@ _CHANGE_FIELDS = {
     "quantity_text": "貨量", "stated_pieces": "件數", "stated_weight": "重量", "note": "注意事項",
 }
 _MISSING_LABEL = "缺資料"
+# 件數／重量是從貨量原文解析出來的，只跟著 quantity_text 一起換（沒換貨量就不碰）
+_QUANTITY_NUMBERS = ("stated_pieces", "stated_weight")
 
 _PIECES_RE = re.compile(r"(\d[\d,]*)\s*(件|板|箱)")
 _WEIGHT_RE = re.compile(r"(\d[\d,.]*)\s*(kg|KG|公斤)")
@@ -131,11 +133,18 @@ def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
 
 # ---------------------------------------------------------------- 【異動】【取消】（F7）
 def orders_by_source(conn: sqlite3.Connection, message_id: str) -> list[dict[str, Any]]:
-    """某則 LINE 訊息建出來、還沒取消的單，依 id 排序；`message_id` 空字串（手動建的單沒有來源訊息）一律回空。"""
+    """某則 LINE 訊息建出來、還沒取消的單，依 id 排序（一張單只出現一次）；`message_id` 空字串一律回空。
+
+    兩種都算「這則訊息建的單」：機器人讀單時記的 `source_message_id`，以及人從收件匣把這則訊息
+    （例如客戶貼的照片）轉成單時綁定的 `order_line_messages`（`bound_reason = 'converted'`）。
+    """
     if not message_id:
         return []
     return db.rows(
-        conn, "SELECT * FROM orders WHERE source_message_id = ? AND status != 'cancelled' ORDER BY id", (message_id,)
+        conn,
+        "SELECT * FROM orders WHERE status != 'cancelled' AND (source_message_id = ? OR id IN ("
+        "SELECT order_id FROM order_line_messages WHERE message_id = ? AND bound_reason = 'converted')) ORDER BY id",
+        (message_id, message_id),
     )
 
 
@@ -158,6 +167,7 @@ def cancel_orders(conn: sqlite3.Connection, orders: list[dict[str, Any]]) -> tup
 
     在呼叫端的交易裡做，不檢查版本、不管有沒有核對或紅燈（LINE 上已經發生的事一律記錄）。已結案的單不動。
     回傳 (取消的單號, 略過的單號, 要發的通知)。車次沒有「取消」狀態可用，原樣留著，看板與派車配對都看母單的狀態。
+    16:30 收單快照之後才取消的，跟【異動】一樣標上「16:30 後異動」（`update_order_in` 同一套規則）。
     """
     cancelled: list[str] = []
     skipped: list[str] = []
@@ -167,10 +177,13 @@ def cancel_orders(conn: sqlite3.Connection, orders: list[dict[str, Any]]) -> tup
         if order["status"] in service.CLOSED_STATUSES:
             skipped.append(label)
             continue
+        now = clock.now_iso()
+        post_1630 = service._post_1630_fields(conn, now)
         db.update(conn, "orders", order["id"], {
-            "status": "cancelled", "version": int(order["version"]) + 1, "updated_at": clock.now_iso()})
+            "status": "cancelled", "version": int(order["version"]) + 1, "updated_at": now, **post_1630})
         was = line_format.STATUS_LABELS.get(order["status"], order["status"])
-        db.audit(conn, "line_cancel", BOT_ACTOR, f"LINE 取消：有人回覆原訊息寫【取消】（取消前：{was} v{order['version']}）",
+        db.audit(conn, "line_cancel", BOT_ACTOR,
+                 f"LINE 取消：有人回覆原訊息寫【取消】（取消前：{was} v{order['version']}）" + ("［16:30 後異動］" if post_1630 else ""),
                  order_id=order["id"])
         cancelled.append(label)
         if names := open_trip_drivers(conn, order["id"]):
@@ -200,14 +213,18 @@ def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
         skipped: list[str] = []
         for order_id, x in zip(ids, results):  # zip 取較短的一邊：多的原單不動、多的結果忽略
             order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
-            if order is None:
+            if order is None:  # 排隊期間單被刪掉了
+                skipped.append(f"#{order_id}（找不到，沒動）")
                 continue
             if order["status"] == "cancelled":  # 排隊期間被取消了：不再改它
                 skipped.append(f"{order['order_no']}（已取消，沒動）")
                 continue
             fix_asus_date(conn, x, job)
             fields = order_fields(x, job)
-            data: dict[str, Any] = {k: fields[k] for k in _CHANGE_FIELDS if fields[k] not in ("", None)}
+            data: dict[str, Any] = {
+                k: fields[k] for k in _CHANGE_FIELDS if k not in _QUANTITY_NUMBERS and fields[k] not in ("", None)}
+            if "quantity_text" in data:  # 貨量原文換了，件數／重量跟著重算（讀不出來就清空），護欄才不會拿舊數字比
+                data.update({k: fields[k] for k in _QUANTITY_NUMBERS})
             data["missing_fields"] = fields["missing_fields"]
             service.update_order_in(conn, order_id, data, BOT_ACTOR)
             _audit_change(conn, order, data)

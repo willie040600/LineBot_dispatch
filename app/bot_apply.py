@@ -317,8 +317,10 @@ def _waiting_job_failed(conn: sqlite3.Connection, job: dict[str, Any]) -> list[O
     label = "取消" if "【取消】" in job["text"] else "異動"
     reason = f"{'AI 讀取' if label == '異動' else '處理'}失敗（{str(job['error'])[:80]}）"
     note = f"{label}：{reason}，已放進收件匣請人工處理"
-    conn.execute("UPDATE line_events SET status = 'pending', note = ? WHERE event_id = ? AND status = 'auto'",
-                 (note, job["event_id"]))
+    cursor = conn.execute("UPDATE line_events SET status = 'pending', note = ? WHERE event_id = ? AND status = 'auto'",
+                          (note, job["event_id"]))
+    if cursor.rowcount == 0:  # 事件已經不在 auto（人處理掉了）：沒有放進收件匣，就不能通知「請到收件匣處理」
+        return []
     return [Outgoing("notify", f"回覆原訊息寫的【{label}】沒有套用：{reason}。請到收件匣處理")]
 
 

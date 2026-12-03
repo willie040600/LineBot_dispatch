@@ -361,6 +361,22 @@ def test_waiting_change_whose_own_read_fails_goes_to_inbox(bot_db, monkeypatch):
     assert "e-change" not in [e["event_id"] for e in line_ingest.list_inbox()["events"]]
 
 
+def test_waiting_change_failure_does_not_notify_when_the_event_was_already_handled(bot_db, monkeypatch):
+    # 失敗時事件已經被人處理掉（不在 auto 了）：事件不動，也不能發「請到收件匣處理」的通知（收件匣裡根本沒有它）
+    fake_ai(monkeypatch, [ai_result(ai_order(**ORIGINAL_READ)), *[ai_draft.AiBadOutput("壞輸出")] * 3])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    reply("e-change", CHANGE_TEXT)
+    note_before = event_row("e-change")["note"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE line_events SET status = 'ignored' WHERE event_id = 'e-change'")
+    run_jobs()
+
+    assert [j["status"] for j in jobs()] == ["done", "error"]
+    row = event_row("e-change")
+    assert row["status"] == "ignored" and row["note"] == note_before
+    assert [m["kind"] for m in outbox()] == ["reply"]  # 只有收到時那句，沒有通知
+
+
 def test_waiting_change_event_handled_by_staff_is_not_reopened_by_retry(bot_db, monkeypatch):
     # 失敗進了收件匣、人已經處理掉（略過）：之後重試成功也不能把事件又翻回 auto
     fake_ai(monkeypatch, [ai_result(ai_order(**ORIGINAL_READ)), *[ai_draft.AiBadOutput("壞輸出")] * 3])

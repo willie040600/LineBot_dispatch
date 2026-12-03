@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 
-from app import ai_jobs, clock, db, dispatch, drivers, line_ingest, line_send, service
+from app import ai_jobs, bot_ai, clock, db, dispatch, drivers, line_ingest, line_send, service
 from conftest import GROUP, fake_ai, set_role, set_setting, text_event
 
 DISPATCHER = "Udispatcher-1"
@@ -191,6 +191,46 @@ def test_two_drivers_for_one_order_in_one_message_get_two_trips(big_group):
     assert get_order(order["id"])["version"] == order["version"] + 2
 
 
+@pytest.mark.parametrize("repost", [
+    "@測試阿明 測試客戶甲\n@測試小華 測試客戶甲",  # 已派的司機在前
+    "@測試小華 測試客戶甲\n@測試阿明 測試客戶甲",  # 新司機在前：結果不能因為順序不同而變成改派
+])
+def test_repost_adding_a_second_driver_is_not_a_reassign(big_group, repost):
+    order = make_order()
+    send("e-rp1", "@測試阿明 測試客戶甲", msg_id="m-rp1")
+    [first] = trips_of(order["id"])
+    version = get_order(order["id"])["version"]
+
+    send("e-rp2", repost, msg_id="m-rp2")
+
+    old_trip, new_trip = trips_of(order["id"])
+    assert (old_trip["id"], old_trip["driver"]) == (first["id"], "測試阿明")  # 阿明那一趟還在
+    assert new_trip["driver"] == "測試小華"
+    assert (old_trip["reassigned_via_line"], new_trip["reassigned_via_line"]) == (0, 0)
+    assert (old_trip["previous_driver"], new_trip["previous_driver"]) == ("", "")
+    assert old_trip["status"] == new_trip["status"] == "dispatched"
+    assert old_trip["dispatched_at"] == first["dispatched_at"]  # 阿明那一趟沒有被重新派
+    # 兩趟都記成由這則訊息派／再確認：之後司機回「收到」找得到最近一則派車訊息（Task 11）
+    assert old_trip["dispatch_message_id"] == new_trip["dispatch_message_id"] == "m-rp2"
+    assert get_order(order["id"])["version"] == version + 1  # 只有新增小華那一趟改了母單
+    assert "改派" not in jobs()[1]["result_note"]
+    assert [a["action"] for a in audits(order["id"])].count("line_dispatch") == 2
+
+
+def test_same_driver_again_only_records_the_new_message(big_group):
+    order = make_order()
+    record(order["id"], "測試阿明", message_id="m-1")
+    before = get_order(order["id"])
+    note, out = record(order["id"], "測試阿明", message_id="m-2")
+    assert note.endswith("（已是這位司機，沒動）") and out == []
+    [trip] = trips_of(order["id"])
+    assert trip["dispatch_message_id"] == "m-2" and trip["driver"] == "測試阿明"
+    assert trip["reassigned_via_line"] == 0 and trip["status"] == "dispatched"
+    after = get_order(order["id"])
+    assert after["version"] == before["version"] and after["status"] == before["status"]
+    assert [a["action"] for a in audits(order["id"])].count("line_dispatch") == 1  # 沒有多寫派車紀錄
+
+
 def test_pending_trip_without_driver_gets_the_driver(big_group):
     order = make_order()
     order = service.add_trip(order["id"], {"version": order["version"], "truck_type": "17T"})
@@ -236,6 +276,20 @@ def test_red_light_dispatch_notifies_once(big_group):
     pushes = [m for m in outbox() if m["kind"] == "push"]
     assert [(m["target"], m["text"]) for m in pushes] == [
         (BOSS, f"{order['order_no']} 有紅燈但已在 LINE 派給 測試阿明，請盡快核對")]
+
+
+def test_verified_order_with_a_red_light_is_flagged_and_stays_in_dispatched_column(big_group):
+    """旗標的條件是「沒核對或有未解紅燈」：已核對、但派車時有紅燈的單也會標，才不會被 _sync 退回待核對。"""
+    set_setting("提醒對象ID", BOSS)
+    order = make_order()
+    order = service.verify_order(order["id"], order["version"])
+    with db.transaction() as conn:  # 核對之後資料被改壞（繞過看板的重算），派車時重算才發現紅燈
+        db.update(conn, "orders", order["id"], {"stated_weight": -1})
+    send("e-vred", "@測試阿明 測試客戶甲")
+    after = get_order(order["id"])
+    assert after["verified"] == 1 and after["dispatched_unverified"] == 1
+    assert after["status"] == "dispatched_unacked" and after["red_dispatch_notified"] == 1
+    assert [m["kind"] for m in outbox() if m["kind"] == "push"] == ["push"]
 
 
 def test_dispatch_record_returns_notify_only_for_first_red_dispatch(big_group):
@@ -372,6 +426,24 @@ def test_unmatched_lines_are_listed_after_matches(isolated_db, monkeypatch):
     send("e-mix", "@測試阿明 測試客戶甲\n@測試小華 沒有人認識的客戶")
     assert len(calls) == 1
     assert jobs()[0]["result_note"] == f"對到 {order['order_no']}→測試阿明；沒對到的行：@測試小華 沒有人認識的客戶"
+
+
+def test_nonexistent_order_id_from_ai_is_skipped_silently(big_group, monkeypatch):
+    order = make_order()
+    with db.transaction() as conn:
+        assert dispatch.record_dispatch(conn, 99999, "測試阿明", "大車", "m-x") == ("", [])
+    monkeypatch.setattr(bot_ai, "match_dispatch", lambda text, open_orders: {
+        "matches": [{"order_id": "99999", "drivers": ["測試阿明"]},
+                    {"order_id": str(order["id"]), "drivers": ["測試阿明"]}],
+        "unmatched": []})
+    send("e-ghost", "@測試阿明 測試客戶甲")
+    [job] = jobs()
+    assert job["status"] == "done" and job["result_note"] == f"對到 {order['order_no']}→測試阿明"
+
+    monkeypatch.setattr(bot_ai, "match_dispatch", lambda text, open_orders: {
+        "matches": [{"order_id": "99999", "drivers": ["測試阿明"]}], "unmatched": []})
+    send("e-ghost2", "@測試阿明 測試客戶甲")
+    assert jobs()[1]["result_note"] == "沒對到單"
 
 
 def test_handler_applies_once_even_if_called_twice(big_group):

@@ -3,6 +3,9 @@
 原則（spec 5.6）：LINE 上已經發生的事一律記錄，不被看板的核對／紅燈檢查擋下；那些檢查只擋「人在看板上的操作」。
 所以這裡一律用交易裡讀到的最新資料直接寫，不比對版本號、不丟 ConflictError；沒核對、有紅燈、沒有出車日都照樣記，
 只是標上 `dispatched_unverified`（黃燈），紅燈再推播提醒對象一次（`red_dispatch_notified`）。
+注意：`dispatched_unverified` 的條件是「沒核對，**或有未解紅燈**」，所以一張已核對、但派車時有紅燈的單也會被標上；
+這是為了讓它在 `_sync_order_status_from_trips` 的新規則下留在「已派」欄。看板卡片的標籤（Task 16）不能假設
+旗標 = 尚未核對，要另外看 `verified`。
 
 import 時把處理程式註冊到 `ai_jobs.HANDLERS['dispatch']`；處理程式的約定見 `ai_jobs` 模組說明
 （AI 配對在交易外，結果與 `finish_in` 在同一個寫入交易裡套用，要發的 LINE 訊息用回傳值交給 runner）。
@@ -44,10 +47,11 @@ def record_dispatch(
     """把一位司機（`driver` 空字串＝只是轉貼）記到一張單；回傳 (給工作結果用的一小段說明, 要發的 LINE 訊息)。
 
     呼叫端的交易負責提交；同一個交易裡可以連續呼叫好幾次（每次都讀目前的資料）。
+    找不到這張單（例如 AI 編出不存在的單號）就靜靜略過：回 ("", [])，呼叫端不要把空說明列進結果（同舊機器人）。
     """
     order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
     if order is None:
-        return f"（找不到單 id {order_id}，沒動）", []
+        return "", []
     label = order["order_no"]
     if order["status"] == "cancelled":
         return f"{label}（已取消，沒動）", []
@@ -76,9 +80,10 @@ def _record_driver(
 ) -> tuple[str, list[Outgoing]]:
     order_id, label = order["id"], order["order_no"]
     trips = db.rows(conn, "SELECT * FROM trips WHERE order_id = ? ORDER BY seq, id", (order_id,))
-    live = [t for t in trips if t["driver"] and t["status"] in service.LIVE_TRIP_STATUSES]
+    live = _live_trips(trips)
     key = service._driver_key(driver)
-    if any(service._driver_key(t["driver"]) == key for t in live):
+    if same := next((t for t in live if service._driver_key(t["driver"]) == key), None):
+        _reconfirm_trip(conn, same, message_id, now)  # 內容都不動，只記「這則訊息又點名了他」
         return f"{label}→{driver}（已是這位司機，沒動）", []
 
     stamp = {
@@ -86,7 +91,7 @@ def _record_driver(
         "dispatched_at": now, "acked_at": None,  # 新的派車訊息：先前的「收到」不算數
     }
     empty = next((t for t in trips if t["status"] == "pending" and not t["driver"]), None)
-    # 同一則訊息先後派了兩位司機給同一張單，是兩台車，不是第二位把第一位改派掉
+    # 這則訊息派（或再確認）的司機不是改派的對象：同一則訊息先後派了兩位司機給同一張單，是兩台車，不是第二位把第一位改派掉
     sole = live[0] if len(live) == 1 and not (message_id and live[0]["dispatch_message_id"] == message_id) else None
     previous = ""
     if empty is not None:
@@ -119,6 +124,33 @@ def _record_driver(
              f"LINE 派車：車次 #{seq} 派給「{driver}」（{how}）" + ("｜派車時尚未核對" if unverified else ""),
              order_id=order_id, trip_id=trip_id)
     return f"{label}→{driver}" + (f"（改派，原司機 {previous}）" if previous else ""), outgoing
+
+
+def _live_trips(trips: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """已經派出去、還沒跑完的車次（有司機，狀態是 dispatched／acked／in_transit）。"""
+    return [t for t in trips if t["driver"] and t["status"] in service.LIVE_TRIP_STATUSES]
+
+
+def _reconfirm_trip(conn: sqlite3.Connection, trip: dict[str, Any], message_id: str, now: str) -> None:
+    """這則派車訊息又點名了已經派在這趟的司機（例如重貼訊息、再加一位司機）：只把 `dispatch_message_id` 改成這則訊息，
+    其他欄位和母單都不動。這樣同一則訊息裡另一位司機不會把這趟當成「唯一一趟、可以改派」，
+    司機回「收到」時（Task 11）也找得到他最近一則派車訊息。"""
+    if message_id and trip["dispatch_message_id"] != message_id:
+        _write_trip(conn, trip, {"dispatch_message_id": message_id}, now)
+
+
+def reconfirm_drivers(conn: sqlite3.Connection, order_id: int, names: list[str], message_id: str) -> None:
+    """同一則訊息對同一張單點名好幾位司機時，先把「已經派在這張單上的」那幾位標成由這則訊息再確認，
+    再逐位套用派車規則。這樣結果和訊息裡司機的先後順序無關（`@甲 @乙` 與 `@乙 @甲` 一樣是兩台車，不是改派）。"""
+    order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+    if order is None or order["status"] in service.CLOSED_STATUSES:
+        return
+    keys = {service._driver_key(name) for name in names if name}
+    now = clock.now_iso()
+    trips = db.rows(conn, "SELECT * FROM trips WHERE order_id = ? ORDER BY seq, id", (order_id,))
+    for trip in _live_trips(trips):
+        if service._driver_key(trip["driver"]) in keys:
+            _reconfirm_trip(conn, trip, message_id, now)
 
 
 def _fleet_fill(trip: dict[str, Any], fleet: str) -> dict[str, Any]:
@@ -167,9 +199,12 @@ def handle_dispatch_job(job: dict[str, Any]) -> list[Outgoing]:
                 order_id = int(match["order_id"])
             except (KeyError, TypeError, ValueError):
                 continue  # AI 編出不存在的單號就略過（同舊機器人）
-            for name in _driver_names(conn, match.get("drivers") or []) or [""]:
+            names = _driver_names(conn, match.get("drivers") or [])
+            reconfirm_drivers(conn, order_id, names, job["message_id"])
+            for name in names or [""]:
                 note, messages = record_dispatch(conn, order_id, name, job["group_role"], job["message_id"])
-                items.append(note)
+                if note:  # 空說明＝找不到這張單，略過
+                    items.append(note)
                 outgoing += messages
         conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", (_result_note(items, missed), job["id"]))
     return outgoing

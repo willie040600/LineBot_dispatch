@@ -11,7 +11,7 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from . import ai_jobs, ai_stats, bot_ai, clock, db, line_format, service, settings
+from . import ai_jobs, ai_stats, bot_ai, bot_router, clock, db, line_format, service, settings
 from .line_send import Outgoing
 
 BOT_ACTOR = "LINE 機器人"
@@ -211,6 +211,13 @@ def cancel_orders(conn: sqlite3.Connection, orders: list[dict[str, Any]]) -> tup
     return cancelled, skipped, outgoing
 
 
+def cancel_note(cancelled: list[str], skipped: list[str]) -> str:
+    """【取消】的結果寫進 line_events.note：取消了哪幾張、略過（已結案）哪幾張。"""
+    if cancelled:
+        return "取消 " + "、".join(cancelled) + (f"；已結案沒動：{'、'.join(skipped)}" if skipped else "")
+    return f"取消：原單都已結案，沒動（{'、'.join(skipped)}）"
+
+
 def _job_order_ids(job: dict[str, Any]) -> list[int]:
     return [int(part) for part in str(job["order_ids"] or "").split(",") if part.strip().isdigit()]
 
@@ -220,14 +227,25 @@ def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
 
     結果比原單少，多出來的原單不動；結果比原單多，多的忽略。用 `update_order_in` 直接寫（不比對版本）：
     同事若正在看板上改同一張單，他用舊版本存檔時會吃到版本衝突（看板既有的處理），機器人這邊不會被擋。
+
+    `order_ids` 空白代表排隊時原訊息還在讀單、單還沒建好（【取消】也是這樣排進來）：輪到時才找原單（`_handle_waiting_change_job`）。
     """
     ids = _job_order_ids(job)
-    results = bot_ai.read_orders(job["text"], job["group_role"], clock.today()).get("orders") or []
+    if not ids:
+        return _handle_waiting_change_job(job)
+    return _apply_change(job, ids, job["text"])
+
+
+def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bool = False) -> list[Outgoing]:
+    """AI 讀 `text`、把結果套到 `ids` 這幾張單。`waiting`：這是等原訊息讀完才處理的【異動】，結果也寫回事件的備註。"""
+    results = bot_ai.read_orders(text, job["group_role"], clock.today()).get("orders") or []
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
         if not ai_jobs.finish_in(conn, job["id"], "異動中" if results else "異動：AI 沒讀出內容"):
             return []  # 工作已被別條路徑結案，不重複套用
         if not results:
+            if waiting:
+                _set_event_note(conn, job["event_id"], "異動（原訊息讀完後才套用）：AI 沒讀出內容")
             return []
         done: list[str] = []
         skipped: list[str] = []
@@ -259,7 +277,70 @@ def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
         elif len(results) < len(ids):
             parts.append(f"AI 只讀出 {len(results)} 筆，其餘原單沒動")
         conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", ("；".join(parts), job["id"]))
+        if waiting:
+            _set_event_note(conn, job["event_id"], "異動（原訊息讀完後才套用）：" + "；".join(parts))
     return outgoing
+
+
+# ---------------------------------------------------------------- 等原訊息讀完才處理的【取消】【異動】
+def _set_event_note(conn: sqlite3.Connection, event_id: str, note: str, status: str = "") -> None:
+    """改回收件事件的備註（有給 status 就連狀態一起改）：排隊時寫的是「還在排隊」，處理完要換成結果。"""
+    if status:
+        conn.execute("UPDATE line_events SET status = ?, note = ? WHERE event_id = ?", (status, note, event_id))
+    else:
+        conn.execute("UPDATE line_events SET note = ? WHERE event_id = ?", (note, event_id))
+
+
+def _handle_waiting_change_job(job: dict[str, Any]) -> list[Outgoing]:
+    """排隊時原訊息還在讀單、找不到原單的【取消】【異動】：讀單工作比這筆先排，輪到這筆時它已經結案，現在才找原單。
+
+    【取消】沒有 AI 的事，找到單就取消；【異動】照一般的流程讀「原文＋異動內容」。找不到原單
+    （讀單失敗變 error、沒讀到訂單、單都已取消）就放進收件匣（事件改成 pending，備註寫明原因）並通知提醒對象，不會悄悄消失。
+    """
+    cancel = "【取消】" in job["text"]  # 兩個詞都寫了就當取消，規則同 bot_router.route
+    label = "取消" if cancel else "異動"
+    with db.reading() as conn:
+        event = db.one(conn, "SELECT quoted_message_id FROM line_events WHERE event_id = ?", (job["event_id"],))
+        quoted = event["quoted_message_id"] if event else ""
+        orders = orders_by_source(conn, quoted)
+    if not cancel and orders:
+        text = orders[0]["source_text"] + bot_router.CHANGE_HEADER + job["text"]
+        return _apply_change(job, [int(o["id"]) for o in orders], text, waiting=True)
+
+    with db.transaction() as conn:
+        if not ai_jobs.finish_in(conn, job["id"], "取消中" if cancel else "異動：找不到原單"):
+            return []  # 工作已被別條路徑結案
+        orders = orders_by_source(conn, quoted)  # 在寫入交易裡再找一次，取消的對象以這一刻為準
+        if not orders:
+            return _park_in_inbox(conn, job, quoted, label)
+        cancelled, skipped, outgoing = cancel_orders(conn, orders)
+        note = cancel_note(cancelled, skipped)
+        conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", (note, job["id"]))
+        _set_event_note(conn, job["event_id"], note)
+    return outgoing
+
+
+def _park_in_inbox(conn: sqlite3.Connection, job: dict[str, Any], quoted: str, label: str) -> list[Outgoing]:
+    """原單找不到：事件放進收件匣（pending）並寫明原因，工作結案，另外通知提醒對象。"""
+    reason = _why_no_orders(conn, quoted, label)
+    note = f"{label}：{reason}，已放進收件匣請人工處理"
+    _set_event_note(conn, job["event_id"], note, status="pending")
+    conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", (note, job["id"]))
+    return [Outgoing("notify", f"回覆原訊息寫的【{label}】沒有套用：{reason}。請到收件匣處理")]
+
+
+def _why_no_orders(conn: sqlite3.Connection, quoted: str, label: str) -> str:
+    """看原訊息的讀單工作，說明為什麼沒有單可以取消或異動。"""
+    read = db.one(
+        conn, "SELECT status, error FROM ai_jobs WHERE type = 'order' AND message_id = ? ORDER BY id DESC LIMIT 1",
+        (quoted,)) if quoted else None
+    if read is None:
+        return "找不到原訊息建的單"
+    if read["status"] == "error":
+        return f"原訊息的 AI 讀單失敗（{read['error'][:80]}），沒有單可{label}"
+    if read["status"] == "done":
+        return f"原訊息沒有讀出可{label}的單（AI 沒讀到訂單，或單都已取消）"
+    return f"原訊息的 AI 讀單還沒做完，沒有單可{label}"
 
 
 def _audit_change(conn: sqlite3.Connection, before: dict[str, Any], data: dict[str, Any]) -> None:

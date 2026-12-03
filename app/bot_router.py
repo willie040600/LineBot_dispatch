@@ -18,6 +18,8 @@ change／cancel（F7，回覆原訊息寫【異動】或【取消】）排在最
 也早於看板原本的「回覆提示」（reply_noted）：找得到原訊息建的單就一定照辦。
 找不到原單（例如回覆的是還沒轉單的照片、或看板貼出去的訊息）就不算 F7，`route` 回 None，
 交回看板原本的規則（回覆提示亮燈、進收件匣），訊息不會被悄悄吞掉。
+例外是 change_wait：原訊息的讀單工作還沒做完、單還沒建好（同一批一起拉進來，或本機 AI 沒開、工作排隊中），
+這時排一筆工作在讀單後面，讀完才找原單來取消或異動（見 `_execute_change_wait`）。
 """
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ from .line_send import Outgoing
 logger = logging.getLogger(__name__)
 
 KINDS = (
-    "order_ai", "dispatch_ai", "change", "cancel", "asus_excel", "forwarded_excel",
+    "order_ai", "dispatch_ai", "change", "cancel", "change_wait", "asus_excel", "forwarded_excel",
     "asus_summary_skip", "driver_done", "driver_ack", "media_inbox",
 )
 
@@ -46,7 +48,7 @@ _DRIVER_LINE_RE = re.compile(r"^\s*@", re.M)  # 只算行首的 @（行中間的
 # 決定的種類 → 要排的 AI 工作種類（ai_jobs.JOB_TYPES）
 _JOB_TYPES = {"order_ai": "order", "dispatch_ai": "dispatch"}
 # 【異動】工作的文字 = 第一張原單的原文 + 這個標題 + 異動訊息（同舊機器人 程式碼.js:455）
-_CHANGE_HEADER = "\n\n【異動內容，以這裡為準】\n"
+CHANGE_HEADER = "\n\n【異動內容，以這裡為準】\n"
 
 
 @dataclass
@@ -70,10 +72,16 @@ def route(conn: sqlite3.Connection, n: dict[str, Any], role: str) -> Decision | 
     is_excel = n["msg_type"] == "file" and bool(_EXCEL_RE.search(n["file_name"]))
 
     if _CHANGE_RE.search(text) and n["quoted_message_id"]:
-        # F7：兩個詞都寫了就當取消（同舊機器人，先看【取消】）。查不到原單就不是 F7，交回看板原本的規則。
-        if not _orders_by_source(conn, n["quoted_message_id"]):
-            return None
-        return Decision("cancel", "取消：回覆原訊息") if "【取消】" in text else Decision("change", "異動：回覆原訊息")
+        # F7：兩個詞都寫了就當取消（同舊機器人，先看【取消】）。查不到原單就不是 F7，交回看板原本的規則；
+        # 例外：原訊息的讀單工作還沒做完（單還沒建好），不能當查不到，要排在讀單後面等它做完再處理。
+        cancel = "【取消】" in text
+        if _orders_by_source(conn, n["quoted_message_id"]):
+            return Decision("cancel", "取消：回覆原訊息") if cancel else Decision("change", "異動：回覆原訊息")
+        if _order_job_unfinished(conn, n["quoted_message_id"]):
+            label, then = ("取消", "取消") if cancel else ("異動", "更新")
+            return Decision("change_wait", f"{label}：原訊息還在 AI 排隊，讀完後{then}",
+                            reply="" if role == "華碩" else f"收到，原訊息還在 AI 排隊，讀完後{then}")  # 華碩群不回覆（同 F7）
+        return None
 
     if role in ("華碩", "專車"):
         if role == "華碩" and is_excel and settings.get("華碩建單來源", conn) == "Excel":
@@ -122,6 +130,8 @@ def execute(
     note = decision.note
     if decision.kind in ("change", "cancel"):
         return _execute_change(conn, n, decision.kind)
+    if decision.kind == "change_wait":
+        return _execute_change_wait(conn, n, decision)
     if decision.kind in ("driver_done", "driver_ack"):
         return _execute_driver_report(conn, n, decision.kind, member_name)
     if decision.kind in ("asus_excel", "forwarded_excel"):
@@ -155,10 +165,7 @@ def _execute_change(conn: sqlite3.Connection, n: dict[str, Any], kind: str) -> t
 
     if kind == "cancel":
         cancelled, skipped, outgoing = bot_apply.cancel_orders(conn, orders)
-        if cancelled:
-            note = "取消 " + "、".join(cancelled) + (f"；已結案沒動：{'、'.join(skipped)}" if skipped else "")
-        else:
-            note = f"取消：原單都已結案，沒動（{'、'.join(skipped)}）"
+        note = bot_apply.cancel_note(cancelled, skipped)
         if cancelled and not quiet:
             outgoing += _reply(n, "已取消 " + "、".join(cancelled))
         return note, outgoing
@@ -167,12 +174,36 @@ def _execute_change(conn: sqlite3.Connection, n: dict[str, Any], kind: str) -> t
     job_id = ai_jobs.enqueue(
         conn, event_id=n["event_id"], type="change", group_role=role,
         message_id=n["message_id"], user_id=n["user_id"],
-        text=orders[0]["source_text"] + _CHANGE_HEADER + n["raw_text"],
+        text=orders[0]["source_text"] + CHANGE_HEADER + n["raw_text"],
         order_ids=",".join(str(o["id"]) for o in orders),
     )
     if job_id is None:
         return f"異動 {order_nos}（這則訊息的 AI 工作已經排過）", []
     return f"異動 {order_nos}，已排進 AI 讀取", ([] if quiet else _reply(n, f"收到，{order_nos} 更新中"))
+
+
+def _execute_change_wait(conn: sqlite3.Connection, n: dict[str, Any], decision: Decision) -> tuple[str, list[Outgoing]]:
+    """原訊息的讀單工作還沒做完（單還不存在）：把【取消】【異動】排成一筆工作，放在讀單工作後面。
+
+    佇列依編號先進先出、同一條執行緒一次做一筆，所以輪到這筆時讀單一定做完了（成功、沒讀到單、或失敗滿 3 次變 error）；
+    到時候 `bot_apply.handle_change_job` 才找原單（`order_ids` 留空就是這個意思），找不到就放進收件匣並寫明原因，不會悄悄消失。
+    工作種類沿用 `change`（【取消】由內文有沒有【取消】判斷，規則同 `route`），不用改資料表。
+    """
+    job_id = ai_jobs.enqueue(
+        conn, event_id=n["event_id"], type="change", group_role=_group_role(conn, n["group_id"]),
+        message_id=n["message_id"], user_id=n["user_id"], text=n["raw_text"], order_ids="",
+    )
+    if job_id is None:
+        return f"{decision.note}（這則訊息的 AI 工作已經排過）", []
+    return decision.note, _reply(n, decision.reply)
+
+
+def _order_job_unfinished(conn: sqlite3.Connection, message_id: str) -> bool:
+    """這則 LINE 訊息的讀單工作還沒做完（等著或處理中）。"""
+    row = db.one(
+        conn, "SELECT 1 AS hit FROM ai_jobs WHERE type = 'order' AND message_id = ? AND status IN ('pending', 'running')",
+        (message_id,))
+    return row is not None
 
 
 def _execute_driver_report(

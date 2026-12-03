@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from app import ai_jobs, ai_stats, bot_apply, db, dispatch, line_ingest, service
+from app import ai_draft, ai_jobs, ai_stats, bot_apply, db, dispatch, line_ingest, service
 from conftest import GROUP, USER, fake_ai, set_role, set_setting, text_event
 
 ORIGINAL_MSG = "客戶：測試光電\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n貨量：4 件／9,495 KG"
@@ -219,6 +219,124 @@ def test_cancel_wins_when_both_words_present(bot_db):
     reply("e-both", "【異動】【取消】這張不用了")
     assert get_order(order["id"])["status"] == "cancelled"
     assert jobs() == []
+
+
+# ---------------------------------------------------------------- 原訊息還在 AI 排隊（單還沒建好）
+# 試跑時真的發生過：同一批裡原訊息和 6 秒後的【取消】一起拉進來，回覆處理時讀單工作還沒做完，找不到單，
+# 掉進收件匣，單後來才建出來、沒有被取消。【異動】一樣；本機 AI 沒開、工作排隊時一定會這樣。
+ORIGINAL_READ = {"customer": "測試光電", "pickup_date": "2026/12/10", "pickup_time": "09:00", "pickup_place": "測試甲倉",
+                 "delivery_place": "測試乙倉", "quantity": "4 件／9,495 KG"}
+
+
+def all_orders() -> list[dict]:
+    with db.reading() as conn:
+        return db.rows(conn, "SELECT * FROM orders ORDER BY id")
+
+
+def test_cancel_waits_for_pending_order_job(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(**ORIGINAL_READ))])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))  # 讀單工作排著，單還沒建
+    assert all_orders() == []
+
+    result = reply("e-cancel", "【取消】客戶不要了")
+    assert result["auto"] == 1 and result["pending"] == 0  # 不掉進收件匣
+    row = event_row("e-cancel")
+    assert row["status"] == "auto" and "原訊息還在 AI 排隊，讀完後取消" in row["note"]
+    assert [j["type"] for j in jobs()] == ["order", "change"]  # 排在讀單工作後面（佇列依編號先進先出）
+    [msg] = [m for m in outbox() if m["kind"] == "reply"]
+    assert msg["text"] == "收到，原訊息還在 AI 排隊，讀完後取消"
+
+    run_jobs()
+    [order] = all_orders()
+    assert order["status"] == "cancelled"
+    [log] = [a for a in audits(order["id"]) if a["action"] == "line_cancel"]
+    assert log["actor"] == "LINE 機器人"
+    row = event_row("e-cancel")
+    assert row["status"] == "auto" and order["order_no"] in row["note"]
+    assert [j["status"] for j in jobs()] == ["done", "done"]
+
+
+def test_cancel_waits_for_running_order_job(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(**ORIGINAL_READ))])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    running = ai_jobs.claim_next()  # 執行緒已經領走，AI 還在讀
+    assert running and running["type"] == "order"
+
+    assert reply("e-cancel", "【取消】")["auto"] == 1
+    assert bot_apply.handle_order_job(running) == []  # 讀完、建單
+    run_jobs()
+    [order] = all_orders()
+    assert order["status"] == "cancelled"
+
+
+def test_waiting_cancel_stays_behind_order_job_while_ai_is_offline(bot_db, monkeypatch):
+    # 本機 AI 沒開：讀單工作放回佇列，排在它後面的【取消】不會搶先被做掉（佇列依編號先進先出）
+    fake_ai(monkeypatch, [ai_draft.AiUnavailable("沒開"), ai_result(ai_order(**ORIGINAL_READ))])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    reply("e-cancel", "【取消】")
+
+    runner = ai_jobs.AiJobRunner()
+    assert runner.run_once() is False and runner.ai_offline
+    assert [j["status"] for j in jobs()] == ["pending", "pending"] and all_orders() == []
+    assert runner.run_once() is True and len(all_orders()) == 1  # AI 回來：先讀單
+    assert runner.run_once() is True  # 再處理取消
+    assert [o["status"] for o in all_orders()] == ["cancelled"]
+
+
+def test_change_waits_for_pending_order_job(bot_db, monkeypatch):
+    calls = fake_ai(monkeypatch, [ai_result(ai_order(**ORIGINAL_READ)), ai_result(ai_order(delivery_time="15:00前"))])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+
+    result = reply("e-change", CHANGE_TEXT)
+    assert result["auto"] == 1 and result["pending"] == 0
+    assert "原訊息還在 AI 排隊，讀完後更新" in event_row("e-change")["note"]
+
+    run_jobs()
+    [order] = all_orders()
+    assert order["delivery_time"] == "15:00前" and order["version"] == 2
+    assert order["order_no"] in event_row("e-change")["note"]
+    assert [j["status"] for j in jobs()] == ["done", "done"]
+    # 第二次問 AI 的是「原文＋異動內容」，原文是讀單工作的那一則
+    asked = calls[1][1]
+    assert ORIGINAL_MSG in asked and CHANGE_TEXT in asked and "【異動內容，以這裡為準】" in asked
+
+
+@pytest.mark.parametrize(("text", "label"), [("【取消】客戶不要了", "取消"), (CHANGE_TEXT, "異動")])
+def test_waiting_change_goes_to_inbox_when_order_job_fails(bot_db, monkeypatch, text, label):
+    # 讀單連續失敗（變 error）：排在後面的【取消】【異動】不能悄悄消失，要進收件匣並寫明原因
+    fake_ai(monkeypatch, [ai_draft.AiBadOutput("壞輸出")] * 3)
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    reply("e-wait", text)
+    run_jobs()
+
+    assert all_orders() == []
+    assert [j["status"] for j in jobs()] == ["error", "done"]
+    row = event_row("e-wait")
+    assert row["status"] == "pending"
+    assert f"{label}：原訊息的 AI 讀單失敗" in row["note"] and "壞輸出" in row["note"] and "收件匣" in row["note"]
+    assert "e-wait" in [e["event_id"] for e in line_ingest.list_inbox()["events"]]
+    assert jobs()[1]["result_note"] == row["note"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]  # 另外通知提醒對象，免得沒人看收件匣
+    assert label in push["text"] and "原訊息的 AI 讀單失敗" in push["text"]
+
+
+def test_waiting_cancel_goes_to_inbox_when_no_order_was_read(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result()])  # AI 判斷這則不是叫車
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    reply("e-cancel", "【取消】")
+    run_jobs()
+    row = event_row("e-cancel")
+    assert row["status"] == "pending" and "原訊息沒有讀出可取消的單" in row["note"]
+
+
+def test_cancel_after_order_job_finished_without_orders_goes_straight_to_inbox(bot_db, monkeypatch):
+    # 讀單早就做完（沒讀到單）：已經沒有什麼好等的，照舊交回看板原本的規則
+    fake_ai(monkeypatch, [ai_result()])
+    ingest(text_event("e-orig", ORIGINAL_MSG, msg_id="m-orig"))
+    run_jobs()
+    result = reply("e-cancel", "【取消】")
+    assert result["pending"] == 1 and result["auto"] == 0
+    assert [j["type"] for j in jobs()] == ["order"]
 
 
 # ---------------------------------------------------------------- 找不到原單 → 交回看板原本的規則

@@ -31,7 +31,7 @@ echo ============================================================
   --host 127.0.0.1 ^
   --port %BONSAI_PORT% ^
   --alias bonsai-27b ^
-  --ctx-size 4096 ^
+  --ctx-size 8192 ^
   --parallel 1 ^
   --n-gpu-layers all ^
   --no-context-shift ^

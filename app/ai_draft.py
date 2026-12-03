@@ -36,7 +36,9 @@ _SYSTEM_PROMPT = (
 )
 
 
-CHAT_MAX_TOKENS = 2048  # llama-server 的 --ctx-size 是 4096（提示詞加輸出共用），輸出上限抓一半
+# chat_json 輸出的 token 上限。llama-server 的 --ctx-size 是 8192（start_bonsai.bat；提示詞加輸出共用），
+# 讀單提示詞約一千 token，輸出上限抓一半，足夠一則二十幾趟的華碩彙總；可用環境變數 BONSAI_MAX_TOKENS 覆蓋。
+DEFAULT_CHAT_MAX_TOKENS = 4096
 
 
 class AiUnavailable(Exception):
@@ -49,6 +51,15 @@ class AiBadOutput(Exception):
 
 def bonsai_base_url() -> str:
     return (os.environ.get("BONSAI_API_URL") or DEFAULT_BONSAI_URL).rstrip("/")
+
+
+def chat_max_tokens() -> int:
+    """BONSAI_MAX_TOKENS 有設成正整數就用它，沒設或設錯（不是正整數）就用預設值。"""
+    try:
+        value = int(os.environ.get("BONSAI_MAX_TOKENS", ""))
+    except ValueError:
+        return DEFAULT_CHAT_MAX_TOKENS
+    return value if value > 0 else DEFAULT_CHAT_MAX_TOKENS
 
 
 def _bonsai_asset_paths() -> tuple[Path, Path, Path, Path]:
@@ -252,6 +263,7 @@ def chat_json(system: str, user: str, schema: dict[str, Any] | None = None, time
     連不上、逾時、HTTP 5xx（模型載入中會回 503）丟 AiUnavailable；
     HTTP 200 但內容是空的、不是 JSON 物件、被截斷，或 HTTP 4xx（請求本身有問題，重送也一樣）丟 AiBadOutput。
     """
+    max_tokens = chat_max_tokens()
     if schema is None:
         response_format: dict[str, Any] = {"type": "json_object"}
     else:
@@ -259,7 +271,7 @@ def chat_json(system: str, user: str, schema: dict[str, Any] | None = None, time
     body = {
         "model": "bonsai-27b",
         "temperature": 0,
-        "max_tokens": CHAT_MAX_TOKENS,
+        "max_tokens": max_tokens,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "response_format": response_format,
         # 思考模式一定要關：開著的話 token 全被思考吃光，content 是空字串（見 docs/bonsai.md）。
@@ -281,7 +293,7 @@ def chat_json(system: str, user: str, schema: dict[str, Any] | None = None, time
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise AiBadOutput(f"本機 AI 回應格式不對：{resp.text[:200]}") from exc
     if choice.get("finish_reason") == "length":
-        raise AiBadOutput(f"本機 AI 輸出到達上限（{CHAT_MAX_TOKENS} tokens）被截斷")
+        raise AiBadOutput(f"本機 AI 輸出到達上限（{max_tokens} tokens）被截斷")
     if not isinstance(content, str) or not content.strip():
         raise AiBadOutput("本機 AI 回傳空內容")
     try:

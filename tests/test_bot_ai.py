@@ -165,6 +165,13 @@ def test_match_dispatch_without_at_uses_whole_text(monkeypatch):
     assert result == {"matches": [{"order_id": "A1", "drivers": []}], "unmatched": []}
 
 
+@pytest.mark.parametrize("text", ["", "   ", "\n\n  \n", "\u3000\n"])
+def test_match_dispatch_blank_text_returns_empty_without_ai(monkeypatch, text):
+    calls = fake_ai(monkeypatch, [])
+    assert bot_ai.match_dispatch(text, [open_order("A1", "測試依路")]) == {"matches": [], "unmatched": []}
+    assert calls == []
+
+
 def test_match_dispatch_rejects_malformed_ai_ids(monkeypatch):
     fake_ai(monkeypatch, [{"order_ids": "A1"}])
     with pytest.raises(ai_draft.AiBadOutput):
@@ -255,6 +262,24 @@ def test_chat_json_without_schema_uses_json_object(monkeypatch):
     assert ai_draft.chat_json("系統", "使用者") == {"ok": True}
     assert seen["body"]["response_format"] == {"type": "json_object"}
     assert seen["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_chat_json_max_tokens_default_and_env_override(monkeypatch):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content)["max_tokens"])
+        return completion('{"ok": true}')
+
+    mock_server(monkeypatch, handler)
+    monkeypatch.delenv("BONSAI_MAX_TOKENS", raising=False)
+    ai_draft.chat_json("s", "u", {})
+    monkeypatch.setenv("BONSAI_MAX_TOKENS", "1500")
+    ai_draft.chat_json("s", "u", {})
+    for bad in ("", "abc", "0", "-5"):  # 設錯就退回預設值，不要讓請求壞掉
+        monkeypatch.setenv("BONSAI_MAX_TOKENS", bad)
+        ai_draft.chat_json("s", "u", {})
+    assert seen == [4096, 1500, 4096, 4096, 4096, 4096]
 
 
 def test_chat_json_connection_refused_is_unavailable(monkeypatch):

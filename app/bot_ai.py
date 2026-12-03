@@ -207,6 +207,8 @@ def match_dispatch(text: str, open_orders: list[dict]) -> dict[str, Any]:
     """
     orders = open_orders
     blocks = split_blocks(text) or [{"driver": "", "lines": [l.strip() for l in text.splitlines() if l.strip()]}]
+    if not any(b["lines"] for b in blocks):  # 空白訊息：沒有任何內容可配，不問 AI（舊版這裡會 IndexError）
+        return {"matches": [], "unmatched": []}
     drivers: dict[str, list[str]] = {}
     unmatched: list[str] = []
     for b in blocks:

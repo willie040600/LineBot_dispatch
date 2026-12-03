@@ -29,9 +29,10 @@ start_bonsai.bat
 - 實際執行的指令（路徑會被展開成完整路徑）：
 
 ```text
-engines\llama.cpp\llama-server.exe --model models\bonsai-27b\Bonsai-27B-Q1_0.gguf --mmproj models\bonsai-27b\Bonsai-27B-mmproj-Q8_0.gguf --host 127.0.0.1 --port 8088 --alias bonsai-27b --ctx-size 4096 --parallel 1 --n-gpu-layers all --no-context-shift --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --image-max-tokens 1024 --ubatch-size 512 --jinja --reasoning off --no-webui
+engines\llama.cpp\llama-server.exe --model models\bonsai-27b\Bonsai-27B-Q1_0.gguf --mmproj models\bonsai-27b\Bonsai-27B-mmproj-Q8_0.gguf --host 127.0.0.1 --port 8088 --alias bonsai-27b --ctx-size 8192 --parallel 1 --n-gpu-layers all --no-context-shift --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --image-max-tokens 1024 --ubatch-size 512 --jinja --reasoning off --no-webui
 ```
 
+- `--ctx-size` 是 **8192**（提示詞加輸出共用）。原本是 4096，但一則 20 趟的華碩材積彙總光輸出就要約 2060 個 token（提示詞約 930 個），4096 時輸出上限只能抓 2048，會被截斷；所以調到 8192，`ai_draft.chat_json` 的 `max_tokens` 預設 4096。要調整輸出上限可設環境變數 `BONSAI_MAX_TOKENS`（正整數，設錯就用預設值）；改 `--ctx-size` 時記得一起檢查。
 - 和舊 `start_bonsai.sh` 的差別：拿掉 `--device Vulkan0`（CUDA 版不需要）、拿掉 `--no-mmproj-offload`（舊機器只有 6 GB 顯存才需要，這台 12 GB 不需要），並**新增 `--reasoning off`**（見下）。
 - 啟動成功時 log 會出現 `server_on_li: listening on http://127.0.0.1:8088`（這個版本不是寫 `server is listening`），`GET /health` 回 `{"status":"ok"}`。
 - `.bat` 是純 ASCII：繁體中文 Windows 的 cmd 會把 UTF-8 中文字拆壞，導致指令被切錯。要加訊息請用英文。
@@ -69,7 +70,7 @@ Bonsai 的聊天模板預設開啟「思考」。實測沒關的時候，`max_to
 |---|---|
 | 讀一則文字 | **約 3.5 ~ 3.9 秒**（prompt 209 tokens 約 0.3 ~ 0.45 秒 + 生成 176 tokens 約 3.0 ~ 3.4 秒，約 51 ~ 58 tok/s） |
 | 讀一張圖 | **約 3.9 ~ 4.1 秒**（prompt 488 tokens 約 0.7 ~ 0.9 秒 + 生成 176 tokens 約 3.0 ~ 3.1 秒；第一次冷啟動那次 4.7 秒） |
-| 顯示記憶體 | 沒開 llama-server 時整張卡 2.27 ~ 2.31 GB（桌面程式占用）；載入後約 7.0 ~ 7.3 GB。**llama-server 約占 4.9 ~ 5.0 GB**，12 GB 卡還剩約 4.9 GB |
+| 顯示記憶體 | 沒開 llama-server 時整張卡 2.27 ~ 2.31 GB（桌面程式占用）；載入後約 7.0 ~ 7.3 GB。**llama-server 約占 4.9 ~ 5.0 GB**，12 GB 卡還剩約 4.9 GB。`--ctx-size 8192` 實測（2026-12-03）：沒開 2195 MiB → 載入後 **7110 MiB** → 跑完 20 趟長訊息後 7118 MiB（整張卡 12227 MiB，用量遠低於 10 GB；伺服器 log 確認 `n_ctx_slot = 8192`），和 4096 時沒有明顯差別 |
 | 伺服器啟動 | 檔案已在系統快取時約 3 秒就可連線；經 `ai_draft.start_local_bonsai()` 含健康檢查約 5 秒。第一次（磁碟冷）會久一點，預設等待上限 60 秒 |
 | 關閉 | `ai_draft.stop_local_bonsai()`（`taskkill /T /F`）約 1.6 秒，顯存回到 2.3 GB，沒有殘留 `llama-server.exe` |
 
@@ -96,7 +97,7 @@ start_bonsai.bat                                   # 另開視窗，等到出現
 .venv\Scripts\python tools\eval_orders.py --verbose
 ```
 
-結果（RTX 5070 Ti Laptop 12 GB、`--ctx-size 4096`）：
+結果（RTX 5070 Ti Laptop 12 GB；以 `--ctx-size 4096` 測得，改成 8192 後在新啟動的伺服器重跑兩次，結果完全相同）：
 
 | 欄位 | 正確 | 正確率 |
 |---|---|---|
@@ -122,5 +123,14 @@ start_bonsai.bat                                   # 另開視窗，等到出現
   - `missing`：2 個，模型沒列出缺的「取貨地點」「交貨地點」。
   - 字級錯誤：1 個，「龜山區」被讀成「龜區」。
 - 結論：客戶、貨量、交貨地點、急單、備註、筆數都很穩（取貨地點僅 1 個字級錯誤）；錯誤集中在「原文沒寫時該留空」與日期年份。這些是模型本身的限制，提示詞依指示原樣搬移沒有調整；之後要提升準確度，可以優先在 `clean_orders` 加規則（例如時間欄只留符合 `\d{1,2}:\d{2}` 或時段用語的值、交貨日期在原文找不到就清空、取貨日期早於今天很久就加一年），而不是改提示詞。
+- 同一個伺服器若剛處理過別則訊息，提示詞快取（`cache_prompt`）的狀態會讓個別邊界案例偶爾翻轉：有一次在長訊息測試之後立刻重跑，華碩材積彙總的取貨日期變成「2026/12/03」（今天）而不是標題的 12/04，整體掉到 138/154；新啟動的伺服器重跑則每次都是 141/154。所以評估要比較前後差異時，請在新啟動的伺服器上跑。
 - 這個評估只有 14 則、全是虛構資料，數字用來看大方向，不代表真實訊息的準確度；上線試跑時要用真實訊息再評估。
+
+### 長訊息測試（`--ctx-size 8192`）
+
+一則 20 趟的虛構華碩材積彙總（標題「12/04 材積／簽單張數」加 20 行虛構經銷商，每行「名稱 才數 張數」）走 `bot_ai.read_orders`：
+
+- 回傳合法 JSON，`orders` 共 20 筆，20 個客戶名稱全部抄對、順序一致；耗時 32.5 秒。
+- 直接送同一個請求取得 token 數：prompt 931、completion **2063**、`finish_reason: stop`（原本 4096 context 下 2048 的輸出上限會在這裡被截斷）。
+- 弱點：20 筆的 `pickup_date` 全都填成「2026/12/03」（今天），沒有用標題的 12/04；同樣的格式只有 3 行時是對的。這是模型的限制，要靠 `clean_orders` 加規則處理（例如華碩彙總的取貨日期以標題上的日期為準），提示詞沒有調整。
 

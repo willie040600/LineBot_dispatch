@@ -210,14 +210,15 @@ def test_big_group_reply_uses_reply_token_and_event_time(isolated_db, monkeypatc
     assert (reply.kind, reply.reply_token, reply.event_ms) == ("reply", "rt-e-small", 1765000123000)
 
 
-def test_dispatcher_text_in_big_group_is_not_an_order(isolated_db):
+def test_dispatcher_text_in_big_group_is_a_dispatch_not_an_order(isolated_db):
     set_role(GROUP, "大車")
     set_setting("派車人ID", "Udispatcher-1")
     ingest(text_event("e-disp", "@測試司機甲\n客戶：測試光電 A 10:00", user="Udispatcher-1"))
-    assert jobs() == [] and event_row("e-disp")["status"] != "auto"
+    # 含「客戶」也不是叫車：派車人的文字走 F3 派車配對（Task 9）
+    assert [j["type"] for j in jobs()] == ["dispatch"] and event_row("e-disp")["status"] == "auto"
     # 司機回報完成（非派車人，含「完成」）也不是叫車
     ingest(text_event("e-done", "測試光電 A 客戶 完成", user="Udriver-1"))
-    assert jobs() == []
+    assert [j["type"] for j in jobs()] == ["dispatch"]  # 沒有多排任何工作
 
 
 # ---------------------------------------------------------------- 其他訊息維持看板原本的行為

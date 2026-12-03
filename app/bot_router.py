@@ -6,8 +6,7 @@
 規則順序照 `程式碼.js:226-257`（spec 5.3 的表格）。`route()` 回 None 代表「機器人不處理」，
 交回看板原本的收件規則（回覆提示、提到單號、進收件匣或只留紀錄）。
 還沒實作的種類先留位置並回 None，維持現在的看板行為：
-  change／cancel（Task 10）、dispatch_ai（Task 9）、driver_done／driver_ack（Task 11）、
-  asus_excel／forwarded_excel（Task 12）。
+  change／cancel（Task 10）、driver_done／driver_ack（Task 11）、asus_excel／forwarded_excel（Task 12）。
 """
 from __future__ import annotations
 
@@ -30,6 +29,9 @@ _ASUS_SUMMARY_RE = re.compile(r"材積|簽單張數")
 _DRIVER_DONE_RE = re.compile(r"完成|結束|空車")
 
 ORDER_REPLY = "✅ 收到叫車訊息，建單中"
+_DRIVER_LINE_RE = re.compile(r"^\s*@", re.M)  # 只算行首的 @（行中間的「盤貨給 @杰宏」不算司機）
+# 決定的種類 → 要排的 AI 工作種類（ai_jobs.JOB_TYPES）
+_JOB_TYPES = {"order_ai": "order", "dispatch_ai": "dispatch"}
 
 
 @dataclass
@@ -82,7 +84,7 @@ def route(conn: sqlite3.Connection, n: dict[str, Any], role: str) -> Decision | 
         # 司機回「收到／OK」：Task 11 接在這裡（driver_ack）
         no_user_id = not n["user_id"] and "@" in text  # 電腦版 LINE 可能沒帶使用者 ID
         if is_dispatcher or no_user_id:
-            return None  # F3 派車訊息：Task 9 接在這裡（dispatch_ai）
+            return Decision("dispatch_ai", "派車訊息，已排進 AI 配對", reply=_dispatch_reply(text))  # F3
         if bot_ai.ORDER_WORDS.search(text):
             return Decision("order_ai", "叫車訊息，已排進 AI 讀單", reply=ORDER_REPLY)  # F2
     return None
@@ -97,16 +99,22 @@ def execute(
 ) -> tuple[str, list[Outgoing]]:
     """在收件的交易裡套用判斷；回傳 (line_events.note, 待發訊息)。不可在這裡連 LINE。"""
     note = decision.note
-    if decision.kind == "order_ai":
+    if decision.kind in _JOB_TYPES:
         role = _group_role(conn, n["group_id"])
         job_id = ai_jobs.enqueue(
-            conn, event_id=n["event_id"], type="order", group_role=role,
+            conn, event_id=n["event_id"], type=_JOB_TYPES[decision.kind], group_role=role,
             message_id=n["message_id"], user_id=n["user_id"], text=n["raw_text"],
         )
         if job_id is None:
             return f"{note}（這則訊息的 AI 工作已經排過）", []
     # asus_summary_skip 只留紀錄；media_inbox 由收件流程照舊存附件、進收件匣。
     return note, _reply(n, decision)
+
+
+def _dispatch_reply(text: str) -> str:
+    """同舊機器人（程式碼.js:249-250）：沒看到這句 = 訊息沒送到，請重貼。N 是行首 @ 的數量，N=0 就省略括號。"""
+    count = len(_DRIVER_LINE_RE.findall(text))
+    return "✅ 收到派車訊息" + (f"（{count} 位司機）" if count else "") + "，配對中"
 
 
 def _reply(n: dict[str, Any], decision: Decision) -> list[Outgoing]:

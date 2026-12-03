@@ -22,7 +22,8 @@ class VersionConflictError(db.ConflictError):
         self.latest = latest
 
 
-CLOSED_STATUSES = ("completed", "archived")
+# cancelled：LINE 上取消的單（看板原本沒有取消狀態）；跟結案一樣，看板不能再改它。
+CLOSED_STATUSES = ("completed", "archived", "cancelled")
 TRIP_STATUS_ORDER = ("pending", "dispatched", "acked", "in_transit", "completed")
 # 司機手上已有派車指示、但尚未跑完的車次：內容一改就必須重新通知。
 LIVE_TRIP_STATUSES = ("dispatched", "acked", "in_transit")
@@ -292,7 +293,7 @@ def _check_version(
 def _assert_open(order: dict[str, Any], actor: str, trip_id: int | None = None) -> None:
     if order["status"] in CLOSED_STATUSES:
         raise db.ConflictError(
-            f"母單 {order['order_no']} 已結案或封存，不可再新增或變更內容與車次。",
+            f"母單 {order['order_no']} 已結案、封存或取消，不可再新增或變更內容與車次。",
             code="ORDER_CLOSED",
             order_id=order["id"],
             trip_id=trip_id,
@@ -509,12 +510,15 @@ def _sync_order_status_from_trips(conn: sqlite3.Connection, order_id: int) -> No
     if not row or row["status"] in CLOSED_STATUSES:
         return
     findings = json.loads(row.get("guardrails_json") or "[]")
-    if guardrails.unresolved_reds(findings) or not row["verified"]:
+    trips = db.rows(conn, "SELECT * FROM trips WHERE order_id = ? ORDER BY seq, id", (order_id,))
+    statuses = [t["status"] for t in trips]
+    # LINE 上已經派出去的單（dispatched_unverified）不能因為還沒核對就被退回待核對：
+    # 司機已經拿到派車訊息，單要留在「已派」欄，行政之後再補核對。沒有任何車次派出去時旗標不算數。
+    dispatched_before_verify = bool(row["dispatched_unverified"]) and any(s != "pending" for s in statuses)
+    if (guardrails.unresolved_reds(findings) or not row["verified"]) and not dispatched_before_verify:
         db.update(conn, "orders", order_id, {"status": "pending_verify", "verified": 0})
         return
 
-    trips = db.rows(conn, "SELECT * FROM trips WHERE order_id = ? ORDER BY seq, id", (order_id,))
-    statuses = [t["status"] for t in trips]
     pending_handoff = any(t["handoff_status"] == "handoff_pending_cancel_ack" for t in trips)
     if pending_handoff or row["notify_pending"]:
         # notify_pending 只有「標記已通知」能清除，車次狀態再怎麼變都不會蓋掉。
@@ -731,6 +735,7 @@ def verify_order(
             "verified": 1,
             "verified_by": actor,
             "verified_at": now_str,
+            "dispatched_unverified": 0,  # 派車時沒核對的黃燈，核對完就清掉
             "status": "ready_dispatch",
             "updated_at": now_str,
         })

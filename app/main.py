@@ -16,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import ai_draft, ai_jobs, clock, db, drivers, line_ingest, line_relay, line_send, parsers, seed, service, settings
 from . import bot_apply  # noqa: F401  import 時註冊 AI 讀單工作的處理程式（ai_jobs.HANDLERS['order']）
+from . import dispatch  # noqa: F401  import 時註冊派車配對工作的處理程式（ai_jobs.HANDLERS['dispatch']）
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 

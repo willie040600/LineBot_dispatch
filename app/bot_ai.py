@@ -181,18 +181,15 @@ def closest_in_text(value, text):
 
     比對時空白（半形、全形）都拿掉，規則見 `_match_in_text`。
     例如 AI 把「桃園市龜山區文化一路 100 號」寫成「桃園市龜區文化一路100號」，就找回原文那一段。
-    【異動】工作的文字是「原文 + 標題 + 異動內容」：先找異動內容，那裡有夠像的候選（就算分不出）就以那裡為準，
-    沒有才找原文。
+    【異動】工作的文字是「原文 + 標題 + 異動內容」，原文和異動內容的候選放在一起比，不偏向哪一邊：
+    哪一邊的最像者比另一邊內容不同的最像者高出 MATCH_MIN_MARGIN 就取那一邊，否則算分不出（None）。
+    這樣異動只改交貨地點時，AI 讀歪的、其實沒變的取貨地點，會回原文找，不會被異動的新地址換掉；
+    兩邊真的一樣像就請人核對（同樣的地點在兩邊各寫一次不算兩個地點）。
     """
     v = value.replace(" ", "").replace("　", "")
     if not v:
         return None
-    original, change = split_change(text)
-    for part in (original,) if change is None else (change, original):
-        status, found = _match_in_text(v, part)
-        if status != "none":
-            return found
-    return None
+    return _match_in_text(v, text)[1]
 
 
 def asus_heading_date(text, today):

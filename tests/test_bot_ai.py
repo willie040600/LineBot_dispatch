@@ -343,17 +343,41 @@ def test_match_tie_between_different_places_is_flagged_not_guessed():
     assert bot_ai.closest_in_text("蘆竹區範例街100號", text) == "蘆竹區範例路100號"
 
 
-def test_match_in_change_job_searches_the_change_part_first():
+def test_match_in_change_job_compares_original_and_change_part():
     original = "客戶：測試光電 提貨：桃園市文化一路 3 號"
-    # 異動內容改成 5 號：AI 寫「4 號」，原文的 3 號和異動的 5 號一樣像，要以異動內容為準，不能平手
+    # 原文的 3 號和異動的 5 號對 AI 的「4 號」一樣像：真的平手，分不出（None），不偏向哪一邊
     text = original + bot_ai.CHANGE_HEADER + "【異動】提貨改到 桃園市文化一路 5 號"
-    assert bot_ai.closest_in_text("桃園市文化一路4號", text) == "桃園市文化一路 5 號"
-    # 異動內容裡沒有夠像的，才找原文
+    assert bot_ai.closest_in_text("桃園市文化一路4號", text) is None
+    # 有一邊明顯比較像（差 0.05 以上）就取那一邊：AI 寫「5 號」→ 異動的；寫「3 號」→ 原文的
+    assert bot_ai.closest_in_text("桃園市文化一路5號", text) == "桃園市文化一路 5 號"
+    assert bot_ai.closest_in_text("桃園市文化一路3號", text) == "桃園市文化一路 3 號"
+    # 異動內容裡沒有夠像的，只有原文有
     text = original + bot_ai.CHANGE_HEADER + "【異動】交貨時間改 15:00前"
     assert bot_ai.closest_in_text("桃園市文化一路4號", text) == "桃園市文化一路 3 號"
-    # 異動內容裡有夠像的、但分不出是哪個：不退回去找原文，直接算分不出（None）
+    # 異動內容裡有夠像的、但分不出是哪個：算分不出（None）
     text = original + bot_ai.CHANGE_HEADER + "【異動】提貨 桃園市文化一路 5 號 或 桃園市文化二路 5 號"
     assert bot_ai.closest_in_text("桃園市文化三路4號", text) is None
+    # 異動內容把同一個地點又寫了一次：內容一樣不算兩個地點，取得到
+    text = original + bot_ai.CHANGE_HEADER + "【異動】提貨維持 桃園市文化一路 3 號，時間改 15:00前"
+    assert bot_ai.closest_in_text("桃園市文化一路 3 號", text) == "桃園市文化一路 3 號"
+
+
+def test_change_to_one_field_never_overwrites_an_unchanged_place_with_the_new_address():
+    # 原文的取貨地點沒變；異動只改交貨地點（新地址和取貨地點只差一個數字）。
+    # AI 把沒變的取貨地點讀得有點不對：要找回原文的 100 號，不能被異動的新地址 200 號換掉
+    original = "客戶：星辰科技\n取貨：桃園市龜山區文化一路 100 號\n交貨：新竹市東區光復路 8 號"
+    text = original + bot_ai.CHANGE_HEADER + "【異動】交貨改到 桃園市龜山區文化一路 200 號"
+    assert bot_ai.closest_in_text("桃園市龜區文化一路100號", text) == "桃園市龜山區文化一路 100 號"
+    ai = {"orders": [order(customer="星辰科技", pickup_place="桃園市龜區文化一路100號",
+                           delivery_place="桃園市龜山區文化一路200號")]}
+    o = bot_ai.clean_orders(ai, text, "專車")["orders"][0]
+    assert o["pickup_place"] == "桃園市龜山區文化一路 100 號"
+    assert o["delivery_place"] == "桃園市龜山區文化一路200號"  # 本來就在原文（異動內容）裡：不動
+    assert o["missing"] == []
+    # 兩邊真的一樣像、分不出（300 號對 100 號、200 號一樣像）：保留 AI 的值並請人核對，絕不是悄悄換成另一個地址
+    ai = {"orders": [order(customer="星辰科技", pickup_place="桃園市龜山區文化一路300號")]}
+    o = bot_ai.clean_orders(ai, text, "專車")["orders"][0]
+    assert o["pickup_place"] == "桃園市龜山區文化一路300號" and o["missing"] == ["取貨地點請核對"]
 
 
 def test_customer_restored_from_text():

@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from . import clock, line_ingest
+from . import clock, http_tls, line_ingest
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,8 @@ class RelayPuller:
         """拉一批、收件、確認；任何錯誤都只記在狀態裡，不往外拋。"""
         headers = {"Authorization": f"Bearer {self._key}"}
         try:
-            with httpx.Client(transport=self._transport, timeout=15.0) as client:
+            # verify 用系統憑證清單（防毒攔截 HTTPS 時才連得上）；測試注入的 transport 照常並存。
+            with httpx.Client(transport=self._transport, timeout=15.0, verify=http_tls.system_ssl_context()) as client:
                 resp = client.get(f"{self.url}/inbox/pull", params={"limit": PULL_LIMIT}, headers=headers)
                 resp.raise_for_status()
                 items = resp.json().get("events") or []

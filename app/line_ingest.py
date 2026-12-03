@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from . import ai_draft, bot_direct, bot_router, clock, db, guardrails, line_send, parsers
+from . import ai_draft, bot_direct, bot_router, clock, db, guardrails, http_tls, line_send, parsers
 from . import textutil as tu
 
 logger = logging.getLogger(__name__)
@@ -228,7 +228,8 @@ def _download_media(n: dict[str, Any]) -> dict[str, Any]:
         return {"error": "尚未設定 LINE 讀取權杖，附件未下載，請到 LINE 群組查看原檔"}
     url = LINE_CONTENT_URL.format(message_id=n["message_id"])
     try:
-        with httpx.Client(timeout=20.0) as client:
+        # verify 用系統憑證清單（防毒攔截 HTTPS 時才連得上），仍然完整驗證憑證。
+        with httpx.Client(timeout=20.0, verify=http_tls.system_ssl_context()) as client:
             with client.stream("GET", url, headers={"Authorization": f"Bearer {token}"}) as resp:
                 if resp.status_code != 200:
                     return {"error": f"LINE 附件下載失敗（HTTP {resp.status_code}），請到群組查看原檔"}

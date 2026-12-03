@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from . import http_tls
 from . import textutil as tu
 
 STATUS_LABELS = {
@@ -176,7 +177,8 @@ def dispatch_one_way_push(message: str, dry_run: bool = True) -> tuple[str, str]
         )
 
     try:
-        with httpx.Client(timeout=10.0) as client:
+        # verify 用系統憑證清單（防毒攔截 HTTPS 時才連得上），仍然完整驗證憑證。
+        with httpx.Client(timeout=10.0, verify=http_tls.system_ssl_context()) as client:
             resp = client.post(
                 "https://api.line.me/v2/bot/message/push",
                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},

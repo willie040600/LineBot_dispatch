@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import clock, db, settings
+from . import clock, db, http_tls, settings
 
 API_BASE = "https://api.line.me"
 REPLY_MAX_AGE_SECONDS = 50  # 事件收到超過這麼久（例：電腦剛開機補拉）就不回覆
@@ -86,7 +86,8 @@ def _post(path: str, payload: dict | None = None, method: str = "POST") -> tuple
     """全系統唯一真正連 LINE 的地方。回傳 (HTTP 狀態碼, JSON 內容)；連線失敗回 (0, {"error": ...})，不丟例外。"""
     headers = {"Authorization": f"Bearer {_token()}"}
     try:
-        with httpx.Client(timeout=_TIMEOUT_SECONDS) as client:
+        # verify 用系統憑證清單（防毒攔截 HTTPS 時才連得上），仍然完整驗證憑證。
+        with httpx.Client(timeout=_TIMEOUT_SECONDS, verify=http_tls.system_ssl_context()) as client:
             response = client.request(method, API_BASE + path, headers=headers, json=payload)
     except httpx.HTTPError as exc:
         return 0, {"error": f"{type(exc).__name__}: {exc}"}

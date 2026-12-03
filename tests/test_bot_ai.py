@@ -72,6 +72,120 @@ def test_clean_orders_restores_customer_from_first_line():
     assert o["customer"] == "KWE_範例貿易_北市"
 
 
+# ---------- 華碩標題日期 ----------
+
+ASUS_TEXT = "12/4 材積\n光華資訊 25才 3張\n宏遠電腦 18才 2張"
+
+
+def test_asus_heading_date_overrides_ai_date():
+    # 小模型常把每一趟的日期都填成今天；華碩彙總的取貨日以標題上的日期為準
+    ai = {"orders": [order(customer="光華資訊", pickup_date="2026/12/03", quantity="25才 3張"),
+                     order(customer="宏遠電腦", pickup_date="2026/12/03", quantity="18才 2張")]}
+    result = bot_ai.clean_orders(ai, ASUS_TEXT, "華碩", today=date(2026, 12, 3))
+    assert [o["pickup_date"] for o in result["orders"]] == ["2026/12/04", "2026/12/04"]
+    # 12 月看到 1/5：已經過了很久，算明年（沿用未派查詢的規則）
+    ai = {"orders": [order(customer="光華資訊", pickup_date="2026/12/20")]}
+    result = bot_ai.clean_orders(ai, "1/5 材積\n光華資訊 25才 3張", "華碩", today=date(2026, 12, 20))
+    assert result["orders"][0]["pickup_date"] == "2027/01/05"
+
+
+def test_asus_heading_date_only_when_asus_with_date_first_line():
+    today = date(2026, 12, 3)
+    # 非華碩群：不動
+    ai = {"orders": [order(pickup_date="2026/12/03")]}
+    assert bot_ai.clean_orders(ai, ASUS_TEXT, "專車", today=today)["orders"][0]["pickup_date"] == "2026/12/03"
+    # 沒傳 today：這條規則跳過
+    ai = {"orders": [order(pickup_date="2026/12/03")]}
+    assert bot_ai.clean_orders(ai, ASUS_TEXT, "華碩")["orders"][0]["pickup_date"] == "2026/12/03"
+    # 第一行不是月/日：不動
+    ai = {"orders": [order(pickup_date="2026/12/03")]}
+    text = "光華資訊 25才 3張\n12/4 材積"
+    assert bot_ai.clean_orders(ai, text, "華碩", today=today)["orders"][0]["pickup_date"] == "2026/12/03"
+    # 月日不是真的日期（13/45）：不動
+    ai = {"orders": [order(pickup_date="2026/12/03")]}
+    assert bot_ai.clean_orders(ai, "13/45 材積", "華碩", today=today)["orders"][0]["pickup_date"] == "2026/12/03"
+
+
+@pytest.mark.parametrize("text", ["12/4", "\n  12/4 材積／簽單張數\n光華資訊 25才 3張", "12／4 材積", "12.4 材積"])
+def test_asus_heading_date_accepts_heading_variants(text):
+    ai = {"orders": [order(pickup_date="2026/12/03")]}
+    assert bot_ai.clean_orders(ai, text, "華碩", today=date(2026, 12, 3))["orders"][0]["pickup_date"] == "2026/12/04"
+
+
+# ---------- 時間欄只收時間 ----------
+
+def test_time_field_rejects_dates():
+    text = "12/4 材積\n光華資訊 新竹市東區光復路 50 號 25 才"
+    assert bot_ai.fix_time("12/4", text) == ""  # 日期出現在原文，但它不是時間
+    assert bot_ai.fix_time("明天", "明天 9:00 提貨") == ""
+    ai = {"orders": [order(customer="光華資訊", pickup_time="12/4", pickup_place="新竹市東區光復路 50 號")]}
+    assert bot_ai.clean_orders(ai, text, "華碩")["orders"][0]["pickup_time"] == ""
+    # 真的時間照舊保留
+    assert bot_ai.fix_time("9:00", "提貨 9:00 桃園") == "9:00"
+    assert bot_ai.fix_time("14:00前", "交貨 14:00前 新竹") == "14:00前"
+    assert bot_ai.fix_time("上午", "盡量上午到貨") == "盡量上午到貨"
+    # 「貨已在碼頭」是提示詞規定要抄進取貨時間的字，不是日期
+    assert bot_ai.fix_time("貨已在碼頭", "貨已在碼頭\n配送 12/06 10:00") == "貨已在碼頭"
+
+
+# ---------- 地點與客戶名稱從原文取 ----------
+
+PLACE_TEXT = "12/4 材積\n光華資訊 新竹市東區光復路 50 號 25 才\n宏遠電腦 台中市西屯區工業區一路 3 號 18 才"
+CAR_TEXT = ("明天 12/4 客戶：星辰科技 取貨：桃園市龜山區文化一路 100 號 9:00 "
+            "交貨：新竹科學園區力行路 8 號 14:00 貨量：12 件 約 300 公斤")
+
+
+def test_place_restored_from_text():
+    # AI 把「台中市」寫成「台北市」：換回原文的寫法（含原文的空白）
+    ai = {"orders": [order(customer="宏遠電腦", pickup_place="台北市西屯區工業區一路 3 號")]}
+    o = bot_ai.clean_orders(ai, PLACE_TEXT, "華碩")["orders"][0]
+    assert o["pickup_place"] == "台中市西屯區工業區一路 3 號"
+    assert o["missing"] == []
+    # AI 把「龜山」寫成「龜」
+    ai = {"orders": [order(customer="星辰科技", pickup_place="桃園市龜區文化一路 100 號",
+                           delivery_place="新竹科學園區力行路 8 號")]}
+    o = bot_ai.clean_orders(ai, CAR_TEXT, "專車")["orders"][0]
+    assert o["pickup_place"] == "桃園市龜山區文化一路 100 號"
+    assert o["delivery_place"] == "新竹科學園區力行路 8 號"  # 本來就在原文：不動
+    # 比對函式本身：空白不影響比對，回傳原文的寫法
+    assert bot_ai.closest_in_text("桃園市龜區文化一路100號", CAR_TEXT) == "桃園市龜山區文化一路 100 號"
+    assert bot_ai.closest_in_text("桃園市龜區文化一路100號", "完全無關的內容") is None
+
+
+def test_place_in_text_is_left_alone():
+    # AI 去掉空白但內容跟原文一樣：不算改寫，保留 AI 的寫法
+    ai = {"orders": [order(pickup_place="新竹市東區光復路50號", delivery_place="")]}
+    o = bot_ai.clean_orders(ai, PLACE_TEXT, "華碩")["orders"][0]
+    assert o["pickup_place"] == "新竹市東區光復路50號" and o["delivery_place"] == "" and o["missing"] == []
+
+
+def test_place_unmatched_is_flagged():
+    # 原文裡找不到夠像的地點（AI 編的）：保留 AI 的值，並在 missing 標示請人核對
+    ai = {"orders": [order(pickup_place="高雄市鳳山區某某路 9 號", delivery_place="屏東縣潮州鎮虛構街 7 號",
+                           missing=["交貨日期"])]}
+    o = bot_ai.clean_orders(ai, CAR_TEXT, "專車")["orders"][0]
+    assert o["pickup_place"] == "高雄市鳳山區某某路 9 號"
+    assert o["delivery_place"] == "屏東縣潮州鎮虛構街 7 號"
+    assert o["missing"] == ["交貨日期", "取貨地點請核對", "交貨地點請核對"]
+
+
+def test_customer_restored_from_text():
+    text = "客戶：星辰光電科技股份有限公司\n提貨：12/05 09:00 桃園市龜山區文化一路 100 號"
+    ai = {"orders": [order(customer="星辰先電科技股份有限公司")]}  # 「光」寫成「先」
+    assert bot_ai.clean_orders(ai, text, "專車")["orders"][0]["customer"] == "星辰光電科技股份有限公司"
+    # 原文沒有像樣的客戶名稱：保留 AI 的值，標示請核對
+    ai = {"orders": [order(customer="完全不同的公司名")]}
+    o = bot_ai.clean_orders(ai, text, "專車")["orders"][0]
+    assert o["customer"] == "完全不同的公司名" and o["missing"] == ["客戶名稱請核對"]
+
+
+def test_customer_typo_still_expands_to_first_line():
+    # 先從原文修正客戶名稱，再套「第一行底線分段」的展開
+    text = "KWE_範例貿易_北市\n提貨 12/05 10:00"
+    o = bot_ai.clean_orders({"orders": [order(customer="KWE_範列貿易")]}, text, "專車")["orders"][0]
+    assert o["customer"] == "KWE_範例貿易_北市" and o["missing"] == []
+
+
 # ---------- ORDER_WORDS ----------
 
 def test_order_words_matches_order_messages_only():

@@ -3,17 +3,20 @@
 從舊機器人 worker.py 原樣搬過來（提示詞、schema、修正規則都沒改），差別只有兩點：
   1. AI 改成呼叫本機 Bonsai 27B（`ai_draft.chat_json`，不再用 Ollama）。
   2. `match_dispatch` 回傳每張單的司機是 list（舊版用「、」連成一個字串）。
+搬過來之後，`clean_orders` 另外加了三條固定規則（原則同舊版：值要出自原文，AI 不能自己編）：
+華碩彙總用標題上的日期、時間欄不收日期、客戶與地點換回原文的寫法（原文找不到像的就標「請核對」）。
 本模組不碰資料庫、不送 LINE；AI 連不上丟 `ai_draft.AiUnavailable`、輸出不能用丟 `ai_draft.AiBadOutput`，
 由呼叫端（AI 佇列）決定重試或記失敗。
 """
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from datetime import date
 from typing import Any
 
-from . import ai_draft
+from . import ai_draft, unassigned
 
 # 訊息要有這些字才會交給 AI 讀單（原 Apps Script 程式碼.js 的 ORDER_WORDS，忽略大小寫）
 ORDER_WORDS = re.compile("客戶|取貨|提貨|交貨|到貨|配送|車種|車型|材積|簽單|板數|件數|KG|今日臨時趟", re.I)
@@ -68,6 +71,14 @@ ALREADY_PICKED = ("貨已在碼頭", "貨已取")
 
 URGENT_WORDS = re.compile("急|今日臨時趟|今天要")
 PERIOD = "上午|下午|中午|早上|晚上|傍晚"
+# 時間欄的值要像時間：「9:00」「9：00」「9點」（「HH:MM」和時段字另外判斷）
+TIME_LIKE = re.compile(r"\d{1,2}\s*[:：點]")
+# 華碩材積彙總的標題：第一個非空白行開頭是「月/日」，例如「12/4 材積」
+ASUS_HEADING = re.compile(r"^\s*(\d{1,2})[/／.](\d{1,2})")
+# 客戶、地點要從原文取：AI 寫的值不在原文裡時，換成原文裡最像的一段（相似度至少 0.75），找不到就保留並請人核對
+FROM_TEXT_FIELDS = (("customer", "客戶名稱"), ("pickup_place", "取貨地點"), ("delivery_place", "交貨地點"))
+MATCH_MIN_RATIO = 0.75
+MATCH_LEN_SLACK = 2  # 候選子字串的長度：AI 那一段的長度 ±2
 
 
 def in_text(value, text):
@@ -76,12 +87,56 @@ def in_text(value, text):
     return v in flat or v.lstrip("0") in flat
 
 
+def closest_in_text(value, text):
+    """原文裡最像 value 的一段（保留原文的空白和寫法，前後空白去掉）；沒有像到 MATCH_MIN_RATIO 的回 None。
+
+    比對時空白（半形、全形）都拿掉；候選是原文「每一行」裡長度在 len(value)±2 的子字串，用 difflib 算相似度。
+    例如 AI 把「桃園市龜山區文化一路 100 號」寫成「桃園市龜區文化一路100號」，就找回原文那一段。
+    """
+    v = value.replace(" ", "").replace("　", "")
+    if not v:
+        return None
+    matcher = difflib.SequenceMatcher(None)
+    matcher.set_seq2(v)  # seq2 的索引會快取：只設一次，下面逐個換 seq1
+    best_ratio, best = 0.0, None
+    sizes = range(max(1, len(v) - MATCH_LEN_SLACK), len(v) + MATCH_LEN_SLACK + 1)
+    for line in text.splitlines():
+        # 拿掉空白後的每個字，記下它在原行的位置；比對完才能換回原文的寫法（含空白）
+        positions = [i for i, ch in enumerate(line) if ch not in " 　"]
+        flat = "".join(line[i] for i in positions)
+        for size in sizes:
+            for start in range(len(flat) - size + 1):
+                matcher.set_seq1(flat[start:start + size])
+                bar = max(best_ratio, MATCH_MIN_RATIO)
+                if matcher.real_quick_ratio() < bar or matcher.quick_ratio() < bar:
+                    continue  # 連相似度的上限都不到，不用算精確值
+                ratio = matcher.ratio()
+                if ratio >= MATCH_MIN_RATIO and ratio > best_ratio:
+                    best_ratio = ratio
+                    best = line[positions[start]:positions[start + size - 1] + 1].strip()
+    return best
+
+
+def asus_heading_date(text, today):
+    """華碩材積彙總標題上的日期 → YYYY/MM/DD；第一個非空白行不是月/日、或不是真的日期回空字串。
+
+    年份的規則跟未派查詢一樣（`unassigned.resolve_month_day`）：今年，比今天早超過 180 天就當作明年。
+    """
+    first = next((line for line in text.splitlines() if line.strip()), "")
+    m = ASUS_HEADING.match(first)
+    day = unassigned.resolve_month_day(int(m.group(1)), int(m.group(2)), today) if m else None
+    return f"{day:%Y/%m/%d}" if day else ""
+
+
 def fix_time(value, text):
     # 時間要真的出現在原文裡；AI 改了寫法（例如把「12:00前」寫成「12:00 AM」）就回原文抄同一個時刻
     if not value:
         return value
     m = re.search(r"\d{1,2}:\d{2}", value)
     w = re.search(PERIOD, value)
+    # 時間欄只收時間：「12/4」「明天」是日期，就算原文有這幾個字也不是時間（「貨已在碼頭」是提示詞規定要抄進取貨時間的字）
+    if not (m or w or TIME_LIKE.search(value) or any(p in value for p in ALREADY_PICKED)):
+        return ""
     if w and not m:  # 「上午」這類：一律回原文抄整句，例如「盡量上午到貨」
         found = re.search(r"(盡量)?" + w.group(0) + r"(到貨|送達|送到|前)?", text)
         return found.group(0) if found else ""
@@ -95,16 +150,31 @@ def fix_time(value, text):
     return ""  # 原文根本沒有這個時間，是 AI 編的
 
 
-def clean_orders(result, text, role):
+def clean_orders(result, text, role, today=None):
     # 小模型就算提示詞寫了還是會犯的錯，在這裡用固定規則修掉
+    # today 只有華碩標題日期用得到；沒傳（None）就跳過那一條。這裡改的是 AI 讀出的日期，
+    # 之後 bot_apply.fix_asus_date 才會依「華碩日期順延」設定往後挪，順序不能反
+    heading_date = asus_heading_date(text, today) if role == "華碩" and today else ""
     for o in result.get("orders", []):
         if role == "華碩" and not o["delivery_place"]:  # 華碩材積彙總只有出車日，沒有交貨日
             o["delivery_date"] = o["delivery_time"] = ""
+        if heading_date:  # 小模型常把每一趟都填成今天，不理標題上的日期
+            o["pickup_date"] = heading_date
+            o["missing"] = [m for m in o["missing"] if "取貨日期" not in m]
         for k, v in o.items():
             if isinstance(v, str) and v.strip().lower() in BLANKS:
                 o[k] = ""
         for k in ("pickup_time", "delivery_time"):
             o[k] = fix_time(o[k], text)
+        # 客戶、地點要從原文取：AI 改寫的（例如「龜山」少了「山」）換回原文的寫法；原文找不到像的就留著，請人核對。
+        # 這一步放在下面「第一行展開客戶名稱」之前：AI 把名稱寫錯字時，先修成原文的樣子，展開才認得出來
+        for k, label in FROM_TEXT_FIELDS:
+            if isinstance(o[k], str) and o[k].strip() and not in_text(o[k], text):
+                found = closest_in_text(o[k], text)
+                if found:
+                    o[k] = found
+                elif f"{label}請核對" not in o["missing"]:
+                    o["missing"].append(f"{label}請核對")
         o["urgent"] = bool(URGENT_WORDS.search(text))  # 急單只看原文有沒有這些字，不讓 AI 猜
         first = next((l.strip() for l in text.splitlines() if l.strip()), "")
         if o["customer"] and first.startswith(o["customer"]) and "：" not in first and ":" not in first:
@@ -200,7 +270,7 @@ def read_orders(text: str, role: str, today: date) -> dict[str, Any]:
     system = ORDER_PROMPT.replace("{TODAY}", f"{today:%Y/%m/%d}")
     result = ai_draft.chat_json(system, "【群組】" + role + "\n【訊息】\n" + text, ORDER_SCHEMA)
     _check_orders_shape(result)
-    return clean_orders(result, text, role)
+    return clean_orders(result, text, role, today)
 
 
 def match_dispatch(text: str, open_orders: list[dict]) -> dict[str, Any]:

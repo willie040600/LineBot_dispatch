@@ -367,7 +367,8 @@ def test_change_overwrites_each_field_that_has_a_value(bot_db, monkeypatch):
     ))])
     [order] = make_orders(1, missing_fields="交貨日期")
 
-    reply("e-change", "【異動】提貨 12/11 10:30 測試新倉，交貨 12/12 14:00前 測試新倉乙，貨量 6 件／5,000 KG，需磅空車重")
+    # 客戶、地點要寫在訊息裡：AI 讀出來的客戶、地點不在原文時，會被換成原文最像的那一段（找不到就標「請核對」）
+    reply("e-change", "【異動】客戶改測試光電新客戶，提貨 12/11 10:30 測試新倉，交貨 12/12 14:00前 測試新倉乙，貨量 6 件／5,000 KG，需磅空車重")
     run_jobs()
 
     after = get_order(order["id"])
@@ -393,7 +394,7 @@ def test_change_refreshes_ai_original_so_it_is_not_counted_as_misread(bot_db, mo
               "pickup_time": "09:00", "delivery_time": "", "quantity_text": "4 件／9,495 KG", "note": "", "urgent": False}
     [order] = make_orders(1, ai_original_json=json.dumps(fields, ensure_ascii=False))
 
-    reply("e-change", CHANGE_TEXT)
+    reply("e-change", "【異動】交貨時間改 15:00前，12/11 改到測試新倉提貨")  # 新取貨地點要寫在訊息裡，AI 的值才算有出處
     run_jobs()
 
     after = get_order(order["id"])

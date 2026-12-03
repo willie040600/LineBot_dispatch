@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from app import ai_jobs, bot_apply, db, line_ingest, line_send
+from app import ai_jobs, bot_apply, clock, db, line_ingest, line_send
 from conftest import GROUP, USER, fake_ai, set_role, set_setting, text_event
 
 ORDER_MSG = "客戶：測試光電 A\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n貨量：4 件／9,495 KG"
@@ -131,7 +131,8 @@ def test_same_event_twice_creates_one_order(bot_db, monkeypatch):
 
 def test_one_message_with_two_trips_creates_two_orders(bot_db, monkeypatch):
     fake_ai(monkeypatch, [ai_result(ai_order(), ai_order(customer="測試光電 C", pickup_place="測試丙倉"))])
-    ingest(text_event("e-two", ORDER_MSG, msg_id="m-two"))
+    # 訊息要真的寫了第二趟的客戶和地點：AI 讀出來的客戶、地點不在原文裡，會被換成原文最像的那一段
+    ingest(text_event("e-two", ORDER_MSG + "\n客戶：測試光電 C\n提貨：12/10 10:00 測試丙倉", msg_id="m-two"))
     run_jobs()
     created = orders()
     assert [o["customer"] for o in created] == ["測試光電 A", "測試光電 C"]
@@ -285,11 +286,37 @@ def test_asus_text_order_defers_to_next_workday(isolated_db, monkeypatch, defer,
     # 2026/12/11 是週五 → 順延到下週一 12/14
     fake_ai(monkeypatch, [ai_result(ai_order(customer="測試經銷甲", pickup_date="2026/12/11", pickup_time="",
                                              pickup_place="", delivery_place="", quantity="12才 3張"))])
-    ingest(text_event("e-asus-defer", "12/11 材積／簽單張數\n測試經銷甲 12才 3張"))
-    run_jobs()
+    with clock.at("2026-12-03T09:00:00"):  # 標題只有月日：年份取自「今天」，固定今天才不會過了年底就對不上
+        ingest(text_event("e-asus-defer", "12/11 材積／簽單張數\n測試經銷甲 12才 3張"))
+        run_jobs()
     [order] = orders()
     assert order["ship_date"] == expected
     assert json.loads(order["ai_original_json"])["ship_date"] == expected
+
+
+def test_asus_heading_date_applied_before_workday_shift(isolated_db, monkeypatch):
+    # AI 把日期填成今天（2026/12/03）：先用標題的 12/11 取代，再順延到下一個工作日（週五 → 週一）
+    set_role(GROUP, "華碩")
+    set_setting("華碩建單來源", "文字")
+    set_setting("華碩日期順延", "是")
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試經銷甲", pickup_date="2026/12/03", pickup_time="",
+                                             pickup_place="", delivery_place="", quantity="12才 3張"))])
+    with clock.at("2026-12-03T09:00:00"):
+        ingest(text_event("e-asus-heading", "12/11 材積／簽單張數\n測試經銷甲 12才 3張"))
+        run_jobs()
+    [order] = orders()
+    assert order["ship_date"] == "2026-12-14"
+    assert json.loads(order["ai_original_json"])["ship_date"] == "2026-12-14"
+
+
+def test_place_not_in_text_shows_check_flag_on_order(bot_db, monkeypatch):
+    # AI 讀出的取貨地點在原文裡找不到：單照建，「缺資料」欄出現「取貨地點請核對」
+    fake_ai(monkeypatch, [ai_result(ai_order(pickup_place="高雄市鳳山區某某路 9 號"))])
+    ingest(text_event("e-place-flag", ORDER_MSG))
+    run_jobs()
+    [order] = orders()
+    assert order["origin"] == "高雄市鳳山區某某路 9 號"
+    assert order["missing_fields"] == "取貨地點請核對"
 
 
 def test_next_workday_skips_weekend():

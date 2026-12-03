@@ -97,10 +97,7 @@ def parse_query(text: str, today: date) -> tuple[date | None, date, str]:
         return _one_day(today + timedelta(days=2), "後天")
     if match := _DATE_RE.search(text):
         month, day = int(match.group(1)), int(match.group(2))
-        target = _safe_date(today.year, month, day)
-        if target is not None:
-            if target < today - timedelta(days=YEAR_ROLLOVER_DAYS):
-                target = _safe_date(today.year + 1, month, day) or target
+        if (target := resolve_month_day(month, day, today)) is not None:
             return _one_day(target, f"{month:02d}/{day:02d} ")
     return None, today + timedelta(days=DEFAULT_DAYS_AHEAD), LABEL_DEFAULT
 
@@ -114,6 +111,17 @@ def for_range(name: str, today: date) -> tuple[date | None, date, str]:
     if name == "all":
         return None, today + timedelta(days=ALL_DAYS_AHEAD), LABEL_ALL
     return parse_query("", today)
+
+
+def resolve_month_day(month: int, day: int, today: date) -> date | None:
+    """只寫月日的日期 → 完整日期：年份取今年；比今天早超過 180 天就當作明年（12 月看到 1/5 = 明年）。
+
+    不可能的日期（13/45、2/30）回 None。問句（`parse_query`）和機器人讀華碩標題日期（`bot_ai.clean_orders`）共用這一條規則。
+    """
+    target = _safe_date(today.year, month, day)
+    if target is not None and target < today - timedelta(days=YEAR_ROLLOVER_DAYS):
+        target = _safe_date(today.year + 1, month, day) or target
+    return target
 
 
 def _one_day(day: date, label: str) -> tuple[date | None, date, str]:

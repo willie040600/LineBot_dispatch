@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import ai_draft, ai_jobs, clock, db, drivers, line_ingest, line_relay, line_send, parsers, seed, service, settings
+from . import ai_draft, ai_jobs, clock, db, drivers, line_ingest, line_relay, line_send, parsers, seed, service, settings, unassigned
 from . import bot_apply  # noqa: F401  import 時註冊 AI 讀單工作的處理程式（ai_jobs.HANDLERS['order']）
 from . import dispatch  # noqa: F401  import 時註冊派車配對工作的處理程式（ai_jobs.HANDLERS['dispatch']）
 
@@ -328,6 +328,15 @@ def api_list_orders(
 @app.get("/api/orders/{order_id}")
 def api_get_order(order_id: int):
     return service.get_order_by_id(order_id, include_audit=True)
+
+
+@app.get("/api/unassigned")
+def api_unassigned(range_: Literal["today", "tomorrow", "upcoming", "all"] = Query(default="upcoming", alias="range")):
+    """還沒派司機的單（同私訊「未派」）：today 今天（含之前漏派的）、tomorrow 明天、upcoming 今天到未來 3 天、all 全部。"""
+    date_from, date_to, label = unassigned.for_range(range_, clock.today())
+    with db.reading() as conn:
+        groups = unassigned.list_unassigned(conn, date_from, date_to)
+    return {"range": range_, "label": label, "groups": groups}
 
 
 @app.post("/api/orders", status_code=201)

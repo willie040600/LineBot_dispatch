@@ -20,7 +20,7 @@ import sqlite3
 from datetime import date, timedelta
 from typing import Any
 
-from . import ai_jobs, bot_ai, bot_apply, clock, db, drivers, guardrails, service
+from . import ai_jobs, bot_ai, bot_apply, clock, db, drivers, guardrails, service, unassigned
 from .line_send import Outgoing
 
 MATCH_LOOKBACK_DAYS = 2  # 出車日在前天以後的單才拿來配（同舊機器人 openOrdersForAi_）
@@ -296,15 +296,11 @@ def _pick_trip(text: str, pool: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 def _today_unassigned(conn: sqlite3.Connection, today: date) -> list[dict[str, Any]]:
-    """今天出車、還沒結案（沒取消）、而且沒有任何車次填了司機的單，依單的先後排。
-    （Task 13 的 `unassigned.list_unassigned` 做好之後，這裡改成呼叫共用的函式。）"""
-    marks = ", ".join("?" for _ in service.CLOSED_STATUSES)
-    return db.rows(
-        conn,
-        f"SELECT * FROM orders o WHERE o.ship_date = ? AND o.status NOT IN ({marks}) "
-        "AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.order_id = o.id AND TRIM(t.driver) != '') ORDER BY o.id",
-        (today.isoformat(), *service.CLOSED_STATUSES),
-    )
+    """今天出車、還沒結案（沒取消）、而且沒有任何車次填了司機的單，不分車隊、依單的先後排（`id` 是單的編號）。
+    查詢本身是私訊「未派」共用的 `unassigned.list_unassigned`（指定日期，所以不含漏派的與日期不明的）。"""
+    groups = unassigned.list_unassigned(conn, today, today)
+    found = [{**row, "id": row["order_id"]} for rows in groups.values() for row in rows]
+    return sorted(found, key=lambda row: row["id"])
 
 
 def unassigned_reply(conn: sqlite3.Connection, driver: str, today: date) -> str:

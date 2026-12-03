@@ -6,6 +6,7 @@
 3. 有人「回覆」已綁定的訊息，或訊息裡提到某張單號 → 該單亮「新 LINE 回覆」，
    但絕不改訂單狀態與版本，所以不會跟正在改單的同事衝突。
 4. LINE 機器人的規則（`bot_router.route`，例如叫車文字排 AI 讀單）→ 狀態 `auto`，不進收件匣。
+   一對一的私訊與加好友（`bot_direct`，F11 未派查詢）也是 `auto`：回覆在交易外先算好，提交後才發。
 5. 已設定角色的群組（華碩／專車／客戶／大車／小車）其他的文字、圖片、檔案 → 進收件匣待轉單。
 6. 其他（未設定群組、貼圖、加入群組等事件）→ 只留紀錄；機器人被加入群組時記下群組名稱。
 """
@@ -23,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from . import ai_draft, bot_router, clock, db, guardrails, line_send, parsers
+from . import ai_draft, bot_direct, bot_router, clock, db, guardrails, line_send, parsers
 from . import textutil as tu
 
 logger = logging.getLogger(__name__)
@@ -155,7 +156,12 @@ def _group_role(conn: sqlite3.Connection, group_id: str) -> str:
 
 
 def _classify(conn: sqlite3.Connection, n: dict[str, Any]) -> dict[str, Any]:
-    """回傳 {status, order, note, bind, decision}；order 為要綁定或亮提示的訂單，decision 是機器人的判斷。"""
+    """回傳 {status, order, note, bind, decision}；order 為要綁定或亮提示的訂單，decision 是機器人的判斷。
+    私訊與加好友多一個 `direct: True`（沒有 decision，回覆由 `bot_direct.handle_direct` 在交易外先算好）。"""
+    if bot_direct.is_direct(n):
+        allowed = bot_direct.is_allowed(conn, n["user_id"])
+        return {"status": "auto", "order": None, "bind": "", "decision": None, "direct": True,
+                "note": bot_direct.note_for(n, allowed)}
     if n["event_type"] != "message":
         return {"status": "ignored", "order": None, "note": "非訊息事件，僅留紀錄", "bind": "", "decision": None}
 
@@ -248,10 +254,11 @@ def _download_media(n: dict[str, Any]) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- 收件主流程
 def _store_event(n: dict[str, Any], media: dict[str, Any] | None, *,
-                 member_name: str = "", group_name: str = "") -> tuple[str | None, list[line_send.Outgoing]]:
+                 member_name: str = "", group_name: str = "",
+                 direct: list[line_send.Outgoing] | None = None) -> tuple[str | None, list[line_send.Outgoing]]:
     """單一事件一個交易；回傳 (狀態, 交易提交後要發的 LINE 訊息)，已處理過回傳 (None, [])。
 
-    media／member_name／group_name 都是呼叫端在交易外先查好的（連 LINE 不能放在資料庫鎖裡）。
+    media／member_name／group_name／direct（私訊的回覆）都是呼叫端在交易外先查好的（連 LINE 或本機 AI 不能放在資料庫鎖裡）。
     """
     now_str = clock.now_iso()
     outgoing: list[line_send.Outgoing] = []
@@ -268,7 +275,9 @@ def _store_event(n: dict[str, Any], media: dict[str, Any] | None, *,
             )
         decision = _classify(conn, n)
         status, order, note = decision["status"], decision["order"], decision["note"]
-        if status == "auto":
+        if status == "auto" and decision.get("direct"):
+            outgoing = direct or []  # 重複的事件在上面就回去了，所以同一則私訊只會回覆一次
+        elif status == "auto":
             note, outgoing = bot_router.execute(conn, n, decision["decision"], media, member_name)
 
         attachment_id = None
@@ -316,14 +325,26 @@ def _store_event(n: dict[str, Any], media: dict[str, Any] | None, *,
     return status, outgoing
 
 
+def _direct_reply(n: dict[str, Any]) -> list[line_send.Outgoing]:
+    """私訊（F11）的回覆。算不出來就只記 log、不回覆：事件照樣存下並確認，不然這一則會每次拉取都卡住整條佇列。"""
+    try:
+        return bot_direct.handle_direct(n)
+    except Exception:
+        logger.exception("私訊 %s 的回覆算不出來，只留紀錄", n["event_id"])
+        return []
+
+
 def _prefetch(n: dict[str, Any], fetch_media: bool) -> dict[str, Any]:
-    """在資料庫鎖外面先做要連 LINE 的事：下載附件、查發話人名稱、機器人被加入時查群組名稱。"""
+    """在資料庫鎖外面先做要連 LINE 的事：下載附件、查發話人名稱、機器人被加入時查群組名稱、算私訊的回覆。"""
     with db.reading() as conn:
         if _event_exists(conn, n["event_id"]):
             return {"media": None}
         decided = _classify(conn, n)
     bot = decided["decision"]
     extra: dict[str, Any] = {"media": None}
+    if decided.get("direct"):
+        extra["direct"] = _direct_reply(n)  # 狀態查詢要連本機 AI，所以在交易外先算好
+        return extra
     wants_media = decided["status"] == "pending" or (bot is not None and bot.needs_media)
     if fetch_media and wants_media and n["msg_type"] in ("image", "file") and n["message_id"]:
         extra["media"] = _download_media(n)

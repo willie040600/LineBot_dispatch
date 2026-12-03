@@ -5,7 +5,8 @@
     .venv\\Scripts\\python tools\\bonsai_smoke.py --url http://127.0.0.1:8088 --image 某張.png
 
 印出：每種 response_format 能不能用、回傳能不能解析成 JSON、耗時、顯示記憶體用量。
-本腳本不會啟動或關閉伺服器。全部通過結束碼為 0，否則為 1。
+本腳本不會啟動或關閉伺服器。位址預設讀環境變數 BONSAI_API_URL（和看板一致）。
+每個案例都要至少讀出一筆有客戶名稱的訂單才算通過；全部通過結束碼為 0，否則為 1。
 """
 from __future__ import annotations
 
@@ -80,6 +81,11 @@ def vram_text() -> str:
     return f"{v[0]} / {v[1]} MiB" if v else "（讀不到 nvidia-smi）"
 
 
+def has_named_order(orders: list[Any]) -> bool:
+    """至少有一筆訂單的 customer 不是空的。空 orders 或欄位全空的 JSON 形狀雖然對，但等於什麼都沒讀到，不算通過。"""
+    return any(isinstance(o, dict) and str(o.get("customer") or "").strip() for o in orders)
+
+
 def image_part(path: Path) -> dict[str, Any]:
     mime = mimetypes.guess_type(path.name)[0] or "image/png"
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
@@ -121,6 +127,9 @@ def try_format(client: httpx.Client, base: str, label: str, response_format: dic
         if not isinstance(parsed, dict) or not isinstance(parsed.get("orders"), list):
             result["error"] = "JSON 可解析，但不是 {\"orders\": [...]} 的形狀"
             return result
+        if not has_named_order(parsed["orders"]):
+            result["error"] = "JSON 形狀對，但沒有任何一筆訂單有客戶名稱（orders 是空的，或 customer 都是空字串）"
+            return result
         result["parsed"] = parsed
         result["ok"] = True
     except json.JSONDecodeError as exc:
@@ -161,8 +170,10 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", default=f"http://127.0.0.1:{os.environ.get('BONSAI_PORT') or 8088}",
-                    help="llama-server 位址（預設 http://127.0.0.1:%%BONSAI_PORT%%，沒設就是 8088）")
+    ap.add_argument("--url", default=os.environ.get("BONSAI_API_URL")
+                    or f"http://127.0.0.1:{os.environ.get('BONSAI_PORT') or 8088}",
+                    help="llama-server 位址（預設讀環境變數 BONSAI_API_URL；沒設就是 "
+                         "http://127.0.0.1:%%BONSAI_PORT%%，再沒設就是 8088）")
     ap.add_argument("--image", type=Path, default=DEFAULT_IMAGE, help="要送的虛構叫車單圖片")
     ap.add_argument("--timeout", type=float, default=180.0, help="單次請求逾時秒數")
     ap.add_argument("--all-formats", action="store_true",

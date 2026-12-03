@@ -14,6 +14,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from . import local_config
+
+# 這台電腦自己的設定與金鑰（local_settings.env，不進 git）要先讀進環境變數，底下各模組才讀得到；已經存在的環境變數優先。
+local_config.load()
+
 from . import ai_draft, ai_jobs, ai_stats, clock, db, drivers, line_ingest, line_relay, line_send, parsers, scheduler, seed, service, settings, unassigned
 from . import bot_apply  # noqa: F401  import 時註冊 AI 讀單工作的處理程式（ai_jobs.HANDLERS['order']）
 from . import dispatch  # noqa: F401  import 時註冊派車配對工作的處理程式（ai_jobs.HANDLERS['dispatch']）

@@ -192,44 +192,66 @@ def start_local_bonsai(timeout: float = 60.0) -> dict[str, Any]:
         raise db.AppError("本機 AI 啟動逾時，已自動中止並釋放資源。")
 
 
+def _kill_windows_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Windows：用 taskkill 結束 proc 和它底下的子程序。
+
+    /T 連 cmd 底下的 llama-server 一起結束，/F 強制結束，才會立即釋放顯存。
+    taskkill 失敗（回傳碼不是 0、逾時、找不到指令）就退而求其次直接 kill 這個程序，至少不留著管理用的 cmd；
+    這時 llama-server 可能沒跟著結束，要到工作管理員手動結束。
+    """
+    killed = False
+    try:
+        result = subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        killed = result.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        killed = False
+    if not killed:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def stop_local_bonsai_unlocked() -> dict[str, Any]:
     global _managed_proc, _managed_log
     proc = _managed_proc
     _managed_proc = None
     stopped = False
-    if proc is not None and proc.poll() is None:
-        stopped = True
-        if sys.platform == "win32":
-            # /T 連 cmd 底下的 llama-server 一起結束，/F 強制結束，才會立即釋放顯存。
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                capture_output=True,
-                check=False,
-                timeout=15,
-            )
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+    try:
+        if proc is not None and proc.poll() is None:
+            stopped = True
+            if sys.platform == "win32":
+                _kill_windows_tree(proc)
+            else:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait(timeout=5)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-    if _managed_log is not None:
-        try:
-            _managed_log.close()
-        except Exception:
-            pass
-        _managed_log = None
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+                    except ProcessLookupError:
+                        pass
+    finally:
+        # 上面不管怎麼結束（含丟出例外），記錄檔的 handle 一定要關。
+        if _managed_log is not None:
+            try:
+                _managed_log.close()
+            except Exception:
+                pass
+            _managed_log = None
     status = bonsai_health()
     return {
         **status,

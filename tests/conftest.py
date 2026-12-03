@@ -5,9 +5,14 @@ fixture 只有 `isolated_db`（不是 autouse，既有測試檔仍用自己的 f
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import pytest
+
+# 測試不能讀到這台電腦真正的 local_settings.env（裡面可能有 LINE 金鑰）：app.main 一 import 就會讀它，
+# 所以在任何測試 import app 之前，先把路徑指到一個不存在的檔案。
+os.environ["TAISONG_LOCAL_SETTINGS"] = os.path.join(os.path.dirname(__file__), "no_such_local_settings.env")
 
 from app import ai_draft, clock, db, line_send
 

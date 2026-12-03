@@ -177,28 +177,16 @@ def test_conftest_fake_ai_replays_in_order_and_records_calls(monkeypatch):
 
 
 def test_conftest_sent_records_line_posts(monkeypatch):
-    import sys
-    import types
-
+    from app import line_send
     from conftest import sent
 
-    stub = types.ModuleType("app.line_send")
-    stub._post = lambda *a, **k: pytest.fail("真的送出了 LINE 請求")
-    monkeypatch.setitem(sys.modules, "app.line_send", stub)
+    # 先換成「一呼叫就失敗」的版本，確認 sent() 真的把 line_send._post 換掉了。
+    monkeypatch.setattr(line_send, "_post", lambda *a, **k: pytest.fail("真的送出了 LINE 請求"))
     requests = sent(monkeypatch)
     assert requests == []
-    assert stub._post("/v2/bot/message/push", {"to": "Cgroup-test"}) == (200, {})
-    assert stub._post("/v2/bot/message/reply", {"replyToken": "rt-1"}, method="PUT") == (200, {})
+    assert line_send._post("/v2/bot/message/push", {"to": "Cgroup-test"}) == (200, {})
+    assert line_send._post("/v2/bot/message/reply", {"replyToken": "rt-1"}, method="PUT") == (200, {})
     assert requests == [
         {"path": "/v2/bot/message/push", "payload": {"to": "Cgroup-test"}, "method": "POST"},
         {"path": "/v2/bot/message/reply", "payload": {"replyToken": "rt-1"}, "method": "PUT"},
     ]
-
-
-def test_conftest_sent_without_line_send_module_is_a_noop(monkeypatch):
-    import sys
-
-    from conftest import sent
-
-    monkeypatch.setitem(sys.modules, "app.line_send", None)  # 模擬模組還不存在
-    assert sent(monkeypatch) == []

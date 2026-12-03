@@ -1,0 +1,188 @@
+"""LINE 發話的唯一出口：回覆、推播、發話總開關、`line_outbox` 紀錄。
+
+機器人所有對 LINE 說的話都交給 `deliver()`；除了這裡的 `_post`，沒有第二個地方會連 LINE API
+（看板原本的手動提醒按鈕 `line_format.dispatch_one_way_push` 另走自己的路，保留不動）。
+
+每則訊息一定寫一列 `line_outbox`，狀態是下列其中之一：
+  sent           已送出
+  muted          設定「LINE發話」不是「開啟」，只留紀錄（試跑期間預設如此）
+  not_configured 沒有 token，或 notify 沒有設定「提醒對象ID」，沒送
+  stale_skipped  回覆的事件太舊，權杖多半已失效；不送，也不改成推播
+  failed         缺收件對象／回覆權杖、LINE 回 4xx/5xx 或連不上
+`deliver` 不會因為網路或 LINE 的問題丟出例外，錯誤只記在 `detail`。
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import quote
+
+import httpx
+
+from . import clock, db, settings
+
+API_BASE = "https://api.line.me"
+REPLY_MAX_AGE_SECONDS = 50  # 事件收到超過這麼久（例：電腦剛開機補拉）就不回覆
+MAX_TEXT_LENGTH = 4900  # LINE 單則文字上限 5000，留點餘裕（同看板 dispatch_one_way_push）
+_TIMEOUT_SECONDS = 10.0
+_DETAIL_BODY_LENGTH = 200
+_MERGE_SEPARATOR = "\n\n"
+
+
+@dataclass
+class Outgoing:
+    """一則要發出去的話。
+
+    reply：用 `reply_token` 回覆；`event_ms` 是事件的 LINE 時間（epoch 毫秒），用來判斷是否過期。
+    push：發給 `to`（使用者或群組 ID）。
+    notify：發給「提醒對象ID」設定裡的每個人。
+    """
+
+    kind: Literal["reply", "push", "notify"]
+    text: str
+    to: str = ""
+    reply_token: str = ""
+    event_ms: int | None = None
+
+
+def deliver(msgs: list[Outgoing]) -> None:
+    """把一批訊息送出（或依總開關只記錄）。
+
+    notify 先展開成發給每位提醒對象的 push；同一批裡發給同一對象的 push 合成一則（用空行隔開），
+    省 LINE 推播額度。reply 一則一則送，不合併。
+    """
+    if not msgs:
+        return
+    with db.reading() as conn:
+        enabled = settings.get("LINE發話", conn) == "開啟"
+        recipients = settings.ids("提醒對象ID", conn) if any(m.kind == "notify" for m in msgs) else []
+    for item in _expand(msgs, recipients):
+        _deliver_one(item, enabled)
+
+
+def group_name(group_id: str) -> str:
+    """查群組名稱；沒有 token、查不到或出錯都回空字串。（只是讀取，不受發話總開關影響）"""
+    if not group_id:
+        return ""
+    return _lookup(f"/v2/bot/group/{quote(group_id, safe='')}/summary", "groupName")
+
+
+def member_name(group_id: str, user_id: str) -> str:
+    """查群組成員的顯示名稱；沒有 token、查不到或出錯都回空字串。"""
+    if not group_id or not user_id:
+        return ""
+    return _lookup(f"/v2/bot/group/{quote(group_id, safe='')}/member/{quote(user_id, safe='')}", "displayName")
+
+
+def list_outbox(limit: int = 50) -> list[dict]:
+    """最近的發話紀錄，新的在前。"""
+    with db.reading() as conn:
+        return db.rows(conn, "SELECT * FROM line_outbox ORDER BY id DESC LIMIT ?", (max(1, limit),))
+
+
+def _post(path: str, payload: dict | None = None, method: str = "POST") -> tuple[int, dict]:
+    """全系統唯一真正連 LINE 的地方。回傳 (HTTP 狀態碼, JSON 內容)；連線失敗回 (0, {"error": ...})，不丟例外。"""
+    headers = {"Authorization": f"Bearer {_token()}"}
+    try:
+        with httpx.Client(timeout=_TIMEOUT_SECONDS) as client:
+            response = client.request(method, API_BASE + path, headers=headers, json=payload)
+    except httpx.HTTPError as exc:
+        return 0, {"error": f"{type(exc).__name__}: {exc}"}
+    try:
+        body = response.json()
+    except ValueError:
+        body = {"raw": response.text[:_DETAIL_BODY_LENGTH]}
+    return response.status_code, body if isinstance(body, dict) else {"data": body}
+
+
+def _token() -> str:
+    """每次呼叫才讀環境變數，改了不用重開程式。"""
+    return os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+
+
+def _expand(msgs: list[Outgoing], recipients: list[str]) -> list[Outgoing]:
+    """notify 展開成每位提醒對象一則 push，再把同一對象的 push 合成一則；順序依第一次出現。"""
+    result: list[Outgoing] = []
+    merged: dict[tuple[str, str], Outgoing] = {}
+
+    def add(kind: Literal["push", "notify"], to: str, text: str) -> None:
+        item = merged.get((kind, to))
+        if item is None:
+            item = merged[(kind, to)] = Outgoing(kind, text, to=to)
+            result.append(item)
+        else:
+            item.text += _MERGE_SEPARATOR + text
+
+    for msg in msgs:
+        if msg.kind == "notify":
+            for to in recipients:
+                add("push", to, msg.text)
+            if not recipients:
+                add("notify", "", msg.text)  # 沒設定提醒對象：留一列紀錄，不要悄悄丟掉
+        elif msg.kind == "push":
+            add("push", msg.to.strip(), msg.text)
+        else:
+            result.append(msg)
+    return result
+
+
+def _deliver_one(item: Outgoing, enabled: bool) -> None:
+    text = item.text[:MAX_TEXT_LENGTH]
+    target = item.to if item.kind == "push" else ""  # 回覆權杖用過即失效，不寫進紀錄
+    if item.kind not in ("reply", "push", "notify"):
+        return _log(item.kind, target, text, "failed", "不認識的發送種類")
+    if item.kind == "notify":
+        return _log(item.kind, target, text, "not_configured", "「提醒對象ID」沒有設定，沒有人可以收")
+    if item.kind == "push" and not item.to:
+        return _log(item.kind, target, text, "failed", "缺少收件對象")
+    if item.kind == "reply" and not item.reply_token:
+        return _log(item.kind, target, text, "failed", "缺少回覆權杖")
+    if item.kind == "reply" and item.event_ms is not None:
+        age_seconds = (clock.now().timestamp() * 1000 - item.event_ms) / 1000
+        if age_seconds > REPLY_MAX_AGE_SECONDS:
+            return _log(item.kind, target, text, "stale_skipped",
+                        f"事件已過 {int(age_seconds)} 秒（上限 {REPLY_MAX_AGE_SECONDS}），不回覆也不改推播")
+    if not enabled:
+        return _log(item.kind, target, text, "muted", "「LINE發話」是關閉的，只記錄不送出")
+    if not _token():
+        return _log(item.kind, target, text, "not_configured", "沒有設定 LINE_CHANNEL_ACCESS_TOKEN")
+
+    message = {"type": "text", "text": text}
+    if item.kind == "reply":
+        path, payload = "/v2/bot/message/reply", {"replyToken": item.reply_token, "messages": [message]}
+    else:
+        path, payload = "/v2/bot/message/push", {"to": item.to, "messages": [message]}
+    try:
+        status, body = _post(path, payload)
+    except Exception as exc:  # 發話出口不能把錯誤丟回呼叫端（可能是收件迴圈或排程）
+        return _log(item.kind, target, text, "failed", f"{type(exc).__name__}: {exc}"[:_DETAIL_BODY_LENGTH])
+    if 200 <= status < 300:
+        return _log(item.kind, target, text, "sent")
+    _log(item.kind, target, text, "failed", _describe_failure(status, body))
+
+
+def _describe_failure(status: int, body: dict) -> str:
+    if status == 0:
+        return f"連線失敗：{body.get('error', '')}"[:_DETAIL_BODY_LENGTH]
+    return f"{status} {json.dumps(body, ensure_ascii=False)[:_DETAIL_BODY_LENGTH]}"
+
+
+def _log(kind: str, target: str, text: str, status: str, detail: str = "") -> None:
+    with db.transaction() as conn:
+        db.insert(conn, "line_outbox", {
+            "kind": kind, "target": target, "text": text, "status": status,
+            "detail": detail, "created_at": clock.now_iso(),
+        })
+
+
+def _lookup(path: str, field: str) -> str:
+    if not _token():
+        return ""
+    try:
+        status, body = _post(path, None, "GET")
+    except Exception:
+        return ""
+    value = body.get(field, "") if 200 <= status < 300 else ""
+    return value.strip() if isinstance(value, str) else ""

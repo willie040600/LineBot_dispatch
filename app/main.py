@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import ai_draft, clock, db, drivers, line_ingest, line_relay, parsers, seed, service, settings
+from . import ai_draft, clock, db, drivers, line_ingest, line_relay, line_send, parsers, seed, service, settings
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -450,6 +450,11 @@ def api_line_event_ignore(event_id: str, payload: ActorPayload):
 @app.post("/api/line/events/{event_id}/mark-converted")
 def api_line_event_mark_converted(event_id: str, payload: MarkConvertedPayload):
     return line_ingest.mark_event_converted(event_id, payload.order_id, actor=payload.actor)
+
+
+@app.get("/api/line/outbox")
+def api_line_outbox(limit: int = Query(default=50, ge=1, le=500)):
+    return {"outbox": line_send.list_outbox(limit)}
 
 
 @app.post("/api/orders/{order_id}/clear-line-replies")

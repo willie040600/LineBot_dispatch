@@ -5,12 +5,11 @@ fixture 只有 `isolated_db`（不是 autouse，既有測試檔仍用自己的 f
 """
 from __future__ import annotations
 
-import importlib
 from typing import Any
 
 import pytest
 
-from app import ai_draft, clock, db
+from app import ai_draft, clock, db, line_send
 
 GROUP = "Cgroup-test"
 USER = "Utest-user"
@@ -110,19 +109,12 @@ def fake_ai(monkeypatch, responses: list[dict | Exception]) -> list[tuple]:
 
 
 def sent(monkeypatch) -> list[dict]:
-    """把 `line_send._post` 換成只記錄、回傳 `(200, {})` 的假函式；list 內容是 `{"path", "payload", "method"}`。
-
-    `app.line_send` 要到 Task 5 才存在；模組還沒有時就不換，只回傳空 list。
-    """
+    """把 `line_send._post` 換成只記錄、回傳 `(200, {})` 的假函式；list 內容是 `{"path", "payload", "method"}`。"""
     requests: list[dict] = []
 
     def _post(path: str, payload: dict | None = None, method: str = "POST") -> tuple[int, dict]:
         requests.append({"path": path, "payload": payload, "method": method})
         return 200, {}
 
-    try:
-        line_send = importlib.import_module("app.line_send")
-    except ImportError:
-        return requests
-    monkeypatch.setattr(line_send, "_post", _post, raising=False)
+    monkeypatch.setattr(line_send, "_post", _post)
     return requests

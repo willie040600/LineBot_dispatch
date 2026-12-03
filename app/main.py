@@ -525,6 +525,12 @@ def api_drivers():
     return {"drivers": drivers.list_drivers()}
 
 
+@app.get("/api/drivers/board")
+def api_drivers_board():
+    """司機面板：每位司機今天幾趟、最後回報空車、還沒結案的車次，以及要不要提醒「請點選完成哪一趟」。"""
+    return {"drivers": drivers.board_view(clock.today())}
+
+
 @app.post("/api/drivers", status_code=201)
 def api_driver_create(payload: DriverCreatePayload):
     return drivers.create_driver(payload.model_dump())

@@ -9,6 +9,10 @@
 
 import 時把處理程式註冊到 `ai_jobs.HANDLERS['dispatch']`；處理程式的約定見 `ai_jobs` 模組說明
 （AI 配對在交易外，結果與 `finish_in` 在同一個寫入交易裡套用，要發的 LINE 訊息用回傳值交給 runner）。
+
+司機在群組的回報（F6）也寫在這裡：`driver_ack`（回「收到」→ 他最近一則派車訊息點名的車次變 acked）、
+`driver_done`（回「XX 結束」→ 對得到的那一趟變 completed）；都不跑 AI、不擋任何事，司機不回也沒關係。
+取消的單的車次狀態會停在 dispatched／acked（車次沒有取消狀態），所以所有查車次的地方都要排除母單已結案或取消的。
 """
 from __future__ import annotations
 
@@ -134,7 +138,7 @@ def _live_trips(trips: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _reconfirm_trip(conn: sqlite3.Connection, trip: dict[str, Any], message_id: str, now: str) -> None:
     """這則派車訊息又點名了已經派在這趟的司機（例如重貼訊息、再加一位司機）：只把 `dispatch_message_id` 改成這則訊息，
     其他欄位和母單都不動。這樣同一則訊息裡另一位司機不會把這趟當成「唯一一趟、可以改派」，
-    司機回「收到」時（Task 11）也找得到他最近一則派車訊息。"""
+    司機回「收到」時（`driver_ack`）也找得到他最近一則派車訊息。"""
     if message_id and trip["dispatch_message_id"] != message_id:
         _write_trip(conn, trip, {"dispatch_message_id": message_id}, now)
 
@@ -180,6 +184,136 @@ def _insert_trip(
         "origin": order["origin"], "destination": order["destination"],
         **stamp, "created_at": now, "updated_at": now,
     })
+
+
+# ---------------------------------------------------------------- 司機回報：收到（F6 之前的確認）與結束（F6）
+# 時間：`at` 是機器人處理這則訊息的當下（`clock.now_iso()`，同舊機器人的 now_()），不是 LINE 事件時間。
+# 派車時間（dispatched_at）、回報時間（last_empty_at）、完成時間（completed_at）都在同一支時鐘上，面板才能直接比較先後；
+# 電腦關機後補收訊息時，事件時間會比處理時間早很多，混著比會判錯。
+UNASSIGNED_LIST_LIMIT = 5  # 同舊機器人 left.slice(0, 5)
+
+
+def driver_ack(conn: sqlite3.Connection, driver: str, at: str) -> int:
+    """司機回「收到」：把他「最近一則派車訊息」點名的那批車次、還在 `dispatched` 的改成 `acked`；回傳確認了幾趟。
+
+    不回覆、不擋任何事（司機不回也沒關係）。呼叫端的交易負責提交；`driver` 要是名單上的本名。
+    「最近一則」看派車訊息本身的先後，不看 `dispatched_at`：重貼訊息會把 `dispatch_message_id` 改成新那則，
+    但 `dispatched_at` 維持第一次派車的時間（見 `_reconfirm_trip`）。排序用該則訊息在 `line_events` 的收到時間
+    （同時間再比事件的寫入順序）；查不到那則訊息（直接記錄的派車）就用該批車次的最後更新時間。
+    有 `dispatch_message_id` 的才算 LINE 派車；看板派的車沒有派車訊息，不在這裡確認。
+    只在司機還沒跑完的車次（dispatched／acked／in_transit）裡排名：最新那批若已經確認過，就回 0，不往回確認更早的。
+    取消、結案的單的車次完全不碰（取消的單，車次狀態還停在 dispatched）。
+    """
+    key = service._driver_key(driver)
+    mine = [t for t in drivers.live_trips(conn)
+            if t["dispatch_message_id"] and service._driver_key(t["driver"]) == key]
+    batches: dict[str, list[dict[str, Any]]] = {}
+    for trip in mine:
+        batches.setdefault(trip["dispatch_message_id"], []).append(trip)
+    if not batches:
+        return 0
+    stamps = {mid: (*_message_stamp(conn, mid, trips), max(t["id"] for t in trips)) for mid, trips in batches.items()}
+    newest = max(stamps, key=stamps.__getitem__)
+    now = clock.now_iso()
+    touched: set[int] = set()
+    count = 0
+    for trip in batches[newest]:
+        if trip["status"] != "dispatched":
+            continue
+        _write_trip(conn, trip, {"status": "acked", "acked_at": at}, now)
+        db.audit(conn, "line_ack", bot_apply.BOT_ACTOR,
+                 f"司機「{driver}」在 LINE 回覆收到：車次 #{trip['seq']} 已確認",
+                 order_id=trip["order_id"], trip_id=trip["id"])
+        touched.add(trip["order_id"])
+        count += 1
+    for order_id in sorted(touched):
+        _bump_order(conn, order_id, now)
+    return count
+
+
+def _message_stamp(conn: sqlite3.Connection, message_id: str, trips: list[dict[str, Any]]) -> tuple[str, int]:
+    """一則派車訊息的先後：(在 line_events 的收到時間, 事件寫入順序)；沒有那則訊息就用車次最後更新時間。"""
+    row = db.one(
+        conn,
+        "SELECT received_at, rowid AS seq FROM line_events WHERE message_id = ? "
+        "ORDER BY received_at DESC, rowid DESC LIMIT 1",
+        (message_id,),
+    )
+    if row:
+        return row["received_at"], int(row["seq"])
+    return max(t["updated_at"] for t in trips), 0
+
+
+def _bump_order(conn: sqlite3.Connection, order_id: int, now: str) -> None:
+    """車次被機器人改了之後：母單版本 +1（看板用母單版本當樂觀鎖），再依車次狀態同步母單狀態。"""
+    order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+    if order is None:
+        return
+    _write_order(conn, order, {}, now)
+    service._sync_order_status_from_trips(conn, order_id)
+
+
+def driver_done(conn: sqlite3.Connection, driver: str, text: str, at: str, today: date) -> dict[str, Any]:
+    """司機回報結束／完成／空車（F6）：先記最後空車時間，再在他今天該結的車次裡找「XX」是哪一趟。
+
+    候選 = 這位司機、車次日期是空的或不晚於 `today`、還沒完成、母單沒結案也沒取消的車次；
+    用 `bot_ai.candidates(text, …)`（不用 AI）比對客戶和地點：獨有的名稱（sure）剛好一筆、或候選只有一筆 → 那一趟
+    標 `completed`（`completed_at` 寫 `at`）、母單版本 +1 並同步狀態。其他情況（對不到、對到好幾趟、只寫「空車」）
+    一趟都不動，`needs_pick=True`，由看板提醒內勤點選。回傳 `{"completed": [單號], "needs_pick": bool}`。
+    司機手上沒有任何可結的車次時沒東西可點，`needs_pick=False`（看板也不提醒）。
+    `driver` 要是名單上的本名（`drivers.record_report` 用姓名完全比對）。
+    """
+    drivers.record_report(conn, driver, text, at)
+    key = service._driver_key(driver)
+    pool = [t for t in drivers.live_trips(conn, today) if service._driver_key(t["driver"]) == key]
+    picked = _pick_trip(text, pool)
+    if picked is None:
+        return {"completed": [], "needs_pick": bool(pool)}
+    now = clock.now_iso()
+    _write_trip(conn, picked, {"status": "completed", "completed_at": at, "acked_at": picked["acked_at"] or at}, now)
+    db.audit(conn, "line_driver_done", bot_apply.BOT_ACTOR,
+             f"司機「{driver}」在 LINE 回報結束：車次 #{picked['seq']} 完成｜原文：{text.strip()[:60]}",
+             order_id=picked["order_id"], trip_id=picked["id"])
+    _bump_order(conn, picked["order_id"], now)
+    return {"completed": [picked["order_no"]], "needs_pick": False}
+
+
+def _pick_trip(text: str, pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """從司機的車次裡挑出 `text` 指的那一趟；不確定（沒對到、好幾趟都對得上）回 None。"""
+    if not pool:
+        return None
+    candidates = [
+        {
+            "id": str(t["id"]), "date": t["trip_date"] or "", "time": t["pickup_time"], "customer": t["customer"],
+            "from": t["origin"] or t["order_origin"], "to": t["destination"] or t["order_destination"],
+            "qty": t["quantity_text"],
+        }
+        for t in pool
+    ]
+    found, sure = bot_ai.candidates(text, candidates, limit=len(candidates))
+    chosen = next(iter(sure)) if len(sure) == 1 else (found[0]["id"] if len(found) == 1 else None)
+    return next((t for t in pool if str(t["id"]) == chosen), None) if chosen is not None else None
+
+
+def _today_unassigned(conn: sqlite3.Connection, today: date) -> list[dict[str, Any]]:
+    """今天出車、還沒結案（沒取消）、而且沒有任何車次填了司機的單，依單的先後排。
+    （Task 13 的 `unassigned.list_unassigned` 做好之後，這裡改成呼叫共用的函式。）"""
+    marks = ", ".join("?" for _ in service.CLOSED_STATUSES)
+    return db.rows(
+        conn,
+        f"SELECT * FROM orders o WHERE o.ship_date = ? AND o.status NOT IN ({marks}) "
+        "AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.order_id = o.id AND TRIM(t.driver) != '') ORDER BY o.id",
+        (today.isoformat(), *service.CLOSED_STATUSES),
+    )
+
+
+def unassigned_reply(conn: sqlite3.Connection, driver: str, today: date) -> str:
+    """司機回報結束後，今天還有沒派的單就回這段話（同 程式碼.js:430-431，單號用看板的 #MMDD-NNN）；沒有就回空字串。"""
+    left = _today_unassigned(conn, today)
+    if not left:
+        return ""
+    lines = [f"・{o['order_no']} {o['customer']} {o['pickup_time']} {o['origin']}" for o in left[:UNASSIGNED_LIST_LIMIT]]
+    return f"{driver} 已空車，今天還有 {len(left)} 趟沒派：\n" + "\n".join(lines)
 
 
 # ---------------------------------------------------------------- AI 工作處理程式

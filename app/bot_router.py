@@ -5,8 +5,11 @@
 
 規則順序照 `程式碼.js:226-257`（spec 5.3 的表格）。`route()` 回 None 代表「機器人不處理」，
 交回看板原本的收件規則（回覆提示、提到單號、進收件匣或只留紀錄）。
-還沒實作的種類先留位置並回 None，維持現在的看板行為：
-  driver_done／driver_ack（Task 11）、asus_excel／forwarded_excel（Task 12）。
+還沒實作的種類先留位置並回 None，維持現在的看板行為：asus_excel／forwarded_excel（Task 12）。
+
+driver_done／driver_ack（F6）：大／小車群裡不是派車人的人說「完成／結束／空車」或整句「收到／OK」。
+發話人要有 userId 才分得出是誰（沒有就不算司機回報）；不在司機名單裡的人，收件流程會先在交易外查 LINE 暱稱，
+`execute` 再用暱稱自動建檔（同舊機器人 driverName_）。這兩種都只寫看板，不跑 AI；司機不回也不會擋任何事。
 
 change／cancel（F7，回覆原訊息寫【異動】或【取消】）排在最前面，任何群組、任何角色都先看這條，
 也早於看板原本的「回覆提示」（reply_noted）：找得到原訊息建的單就一定照辦。
@@ -20,7 +23,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from . import ai_jobs, bot_ai, db, settings
+from . import ai_jobs, bot_ai, clock, db, drivers, settings
 from .line_send import Outgoing
 
 KINDS = (
@@ -31,7 +34,6 @@ KINDS = (
 _CHANGE_RE = re.compile(r"【異動】|【取消】")
 _EXCEL_RE = re.compile(r"\.xlsx?$", re.I)
 _ASUS_SUMMARY_RE = re.compile(r"材積|簽單張數")
-_DRIVER_DONE_RE = re.compile(r"完成|結束|空車")
 
 ORDER_REPLY = "✅ 收到叫車訊息，建單中"
 _DRIVER_LINE_RE = re.compile(r"^\s*@", re.M)  # 只算行首的 @（行中間的「盤貨給 @杰宏」不算司機）
@@ -89,9 +91,12 @@ def route(conn: sqlite3.Connection, n: dict[str, Any], role: str) -> Decision | 
             return None  # F3 轉貼華碩 Excel：Task 12 接在這裡（forwarded_excel）
         if not text:
             return None
-        if not is_dispatcher and _DRIVER_DONE_RE.search(text):
-            return None  # F6 司機回報完成／空車：Task 11 接在這裡（driver_done）
-        # 司機回「收到／OK」：Task 11 接在這裡（driver_ack）
+        if n["user_id"] and not is_dispatcher:  # 沒有 userId 分不出是哪位司機，不算司機回報
+            unknown = drivers.by_user_id(conn, n["user_id"]) is None  # 不在名單：先在交易外查 LINE 暱稱
+            if bot_ai.DONE_WORDS.search(text):  # F6：先看結束／完成（同舊機器人的順序），再看「收到」
+                return Decision("driver_done", "司機回報結束／空車", needs_member_name=unknown)
+            if bot_ai.ACK_WORDS.match(text):
+                return Decision("driver_ack", "司機回「收到」", needs_member_name=unknown)
         no_user_id = not n["user_id"] and "@" in text  # 電腦版 LINE 可能沒帶使用者 ID
         if is_dispatcher or no_user_id:
             return Decision("dispatch_ai", "派車訊息，已排進 AI 配對", reply=_dispatch_reply(text))  # F3
@@ -111,6 +116,8 @@ def execute(
     note = decision.note
     if decision.kind in ("change", "cancel"):
         return _execute_change(conn, n, decision.kind)
+    if decision.kind in ("driver_done", "driver_ack"):
+        return _execute_driver_report(conn, n, decision.kind, member_name)
     if decision.kind in _JOB_TYPES:
         role = _group_role(conn, n["group_id"])
         job_id = ai_jobs.enqueue(
@@ -158,6 +165,36 @@ def _execute_change(conn: sqlite3.Connection, n: dict[str, Any], kind: str) -> t
     if job_id is None:
         return f"異動 {order_nos}（這則訊息的 AI 工作已經排過）", []
     return f"異動 {order_nos}，已排進 AI 讀取", ([] if quiet else _reply(n, f"收到，{order_nos} 更新中"))
+
+
+def _execute_driver_report(
+    conn: sqlite3.Connection, n: dict[str, Any], kind: str, member_name: str
+) -> tuple[str, list[Outgoing]]:
+    """F6：司機回「收到」→ 確認他最近一批派車；回報結束／空車 → 記空車時間、結掉對得到的那一趟，今天還有沒派的單就回清單。"""
+    from . import dispatch  # 放在函式裡：頂端 import 會繞成圈（dispatch → service → line_ingest → bot_router）
+
+    driver = _driver_name(conn, n["user_id"], member_name)
+    at, today = clock.now_iso(), clock.today()
+    if kind == "driver_ack":
+        count = dispatch.driver_ack(conn, driver, at)
+        return (f"{driver} 回「收到」，確認 {count} 趟" if count else f"{driver} 回「收到」，沒有待確認的車次"), []
+    result = dispatch.driver_done(conn, driver, n["raw_text"], at, today)
+    if result["completed"]:
+        note = f"{driver} 回報結束，完成 " + "、".join(result["completed"])
+    elif result["needs_pick"]:
+        note = f"{driver} 回報結束，沒對到是哪一趟，請內勤點選完成哪一趟"
+    else:
+        note = f"{driver} 回報空車（手上沒有待結的車次）"
+    return note, _reply(n, dispatch.unassigned_reply(conn, driver, today))
+
+
+def _driver_name(conn: sqlite3.Connection, user_id: str, member_name: str) -> str:
+    """發話人在司機名單裡就用名單上的本名；不在就用 LINE 暱稱（對得上別名就用本名）建檔，查不到暱稱用 userId（同 driverName_）。"""
+    found = drivers.by_user_id(conn, user_id)
+    if found:
+        return found["name"]
+    name = drivers.canonical_name(conn, member_name) or user_id
+    return drivers.ensure(conn, name, user_id)["name"]
 
 
 def _orders_by_source(conn: sqlite3.Connection, message_id: str) -> list[dict[str, Any]]:

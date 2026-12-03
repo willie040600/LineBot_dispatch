@@ -17,6 +17,10 @@ from . import ai_draft
 
 # 訊息要有這些字才會交給 AI 讀單（原 Apps Script 程式碼.js 的 ORDER_WORDS，忽略大小寫）
 ORDER_WORDS = re.compile("客戶|取貨|提貨|交貨|到貨|配送|車種|車型|材積|簽單|板數|件數|KG|今日臨時趟", re.I)
+# 司機在大／小車群回報結束（原 Apps Script 程式碼.js 的 /完成|結束|空車/，文字裡出現就算）
+DONE_WORDS = re.compile("完成|結束|空車")
+# 司機回「收到」：整句都是確認的字才算（「收到，明天幾點？」是在問問題，不是確認）
+ACK_WORDS = re.compile(r"^\s*(收到|OK|ok|好的?|了解|👌)\s*[!！。.]*\s*$")
 
 ORDER_PROMPT = """你是物流公司的派車助理。下面是 LINE 群組裡的一則訊息，請找出裡面所有「叫車趟次」，每一趟整理成 orders 裡的一筆。
 規則：

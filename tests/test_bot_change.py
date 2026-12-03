@@ -759,6 +759,18 @@ def test_relative_shift_without_keyword_moves_only_pickup_when_delivery_is_not_s
     assert after["ship_date"] == "2026-12-05" and after["delivery_date"] in (None, "")
 
 
+def test_relative_shift_with_time_or_date_after_the_keyword_moves_only_that_date(bot_db, monkeypatch):
+    # 「提貨時間延後一天」有寫是提貨：單上有交貨日期也不能跟著動
+    fake_ai(monkeypatch, [live_read(delivery_date="2026/12/08")])
+    order = live_order(delivery_date="2026-12-08")
+
+    reply("e-change", "【異動】提貨時間延後一天")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-05" and after["delivery_date"] == "2026-12-08"
+
+
 def test_relative_shift_is_plain_calendar_days_not_workdays(bot_db, monkeypatch):
     # 12/4 是週五：延後一天是週六 12/5，不是下個工作日
     fake_ai(monkeypatch, [live_read()])

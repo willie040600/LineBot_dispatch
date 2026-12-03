@@ -254,6 +254,10 @@ def test_relative_date_shift_is_read_from_the_change_part():
     assert shift(change("【異動】送貨往前一天"), TODAY) == [("delivery", -1)]
     assert shift(change("【異動】到貨延後 2 天"), TODAY) == [("delivery", 2)]
     assert shift(change("【異動】配送延到後五天"), TODAY) == [("delivery", 5)]
+    # 關鍵字後面可以接「時間」或「日期」，仍然只動那一個日期（不會被當成沒寫關鍵字而兩個都動）
+    assert shift(change("【異動】提貨時間延後一天"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】交貨時間提前一天"), TODAY) == [("delivery", -1)]
+    assert shift(change("【異動】出車日期延後 2 天"), TODAY) == [("pickup", 2)]
     # 沒有關鍵字：兩個日期都要動（交給呼叫端看單上有哪些日期）
     assert shift(change("【異動】延後一天"), TODAY) == [("", 1)]
     # 一句話兩個位移

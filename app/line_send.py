@@ -10,11 +10,17 @@
   stale_skipped  回覆的事件太舊，權杖多半已失效；不送，也不改成推播
   failed         缺收件對象／回覆權杖、LINE 回 4xx/5xx 或連不上
 `deliver` 不會因為網路或 LINE 的問題丟出例外，錯誤只記在 `detail`。
+
+連不上 LINE（DNS 查不到、連線失敗、連線逾時）會再試最多 2 次，各等 1 秒、3 秒（`RETRY_WAITS`）；
+一則訊息只留一列紀錄，是最後的結果，重試過幾次寫在 `detail`。只重試「請求根本沒送到 LINE」的錯：
+LINE 回了任何 HTTP 狀態、或送出後等回應逾時，都不重試（可能已經發出去，重試會發兩次）。
+回覆的權杖約 50 秒內有效，重試等完會超過就不再試。查名稱（GET，沒有副作用）連 ReadTimeout 也會再試。
 """
 from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import quote
@@ -27,6 +33,10 @@ API_BASE = "https://api.line.me"
 REPLY_MAX_AGE_SECONDS = 50  # 事件收到超過這麼久（例：電腦剛開機補拉）就不回覆
 MAX_TEXT_LENGTH = 4900  # LINE 單則文字上限 5000，留點餘裕（同看板 dispatch_one_way_push）
 _TIMEOUT_SECONDS = 10.0
+RETRY_WAITS = (1.0, 3.0)  # 連不上 LINE 時最多再試 2 次：第一次等 1 秒、第二次等 3 秒
+_sleep = time.sleep  # 測試換成不睡的假函式，不然每次都真的等
+_RETRY_KEY = "retry"  # `_post` 失敗時的 body 標記：這個錯可以安全重試（見 `_safe_to_retry`）
+_TOKEN_EXPIRED_KEY = "token_expired"  # `_send` 標記：回覆權杖快失效了，沒有試滿
 _DETAIL_BODY_LENGTH = 200
 _MERGE_SEPARATOR = "\n\n"
 
@@ -90,12 +100,45 @@ def _post(path: str, payload: dict | None = None, method: str = "POST") -> tuple
         with httpx.Client(timeout=_TIMEOUT_SECONDS, verify=http_tls.system_ssl_context()) as client:
             response = client.request(method, API_BASE + path, headers=headers, json=payload)
     except httpx.HTTPError as exc:
-        return 0, {"error": f"{type(exc).__name__}: {exc}"}
+        return 0, {"error": f"{type(exc).__name__}: {exc}", _RETRY_KEY: _safe_to_retry(exc, method)}
     try:
         body = response.json()
     except ValueError:
         body = {"raw": response.text[:_DETAIL_BODY_LENGTH]}
     return response.status_code, body if isinstance(body, dict) else {"data": body}
+
+
+def _safe_to_retry(exc: httpx.HTTPError, method: str) -> bool:
+    """這個連線錯誤能不能安全地再試一次：只有「請求根本沒送到 LINE」的錯。
+
+    連線失敗（含 DNS 查不到，例如 getaddrinfo failed）、連線逾時：LINE 沒收到，再試不會重複。
+    送出後等回應逾時（ReadTimeout）、寫出逾時（WriteTimeout）：LINE 可能已經處理了，POST 再送會變成同一句話發兩次，不試；
+    GET（查名稱）只是讀取，重複送出沒有副作用，ReadTimeout 也可以再試。
+    """
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return True
+    return method == "GET" and isinstance(exc, httpx.ReadTimeout)
+
+
+def _send(path: str, payload: dict | None = None, method: str = "POST", *, retry_until_ms: int | None = None
+          ) -> tuple[int, dict, int]:
+    """`_post` 加上「連不上 LINE 就再試」：回傳 (HTTP 狀態碼, 內容, 重試了幾次)。
+
+    只有 `_post` 標明可以安全重試的連線錯誤才重試，最多再試 `len(RETRY_WAITS)` 次，每次先等 RETRY_WAITS 的秒數；
+    LINE 回了任何 HTTP 狀態（200、4xx、5xx）都不重試。
+    `retry_until_ms`：回覆權杖在這個時間（epoch 毫秒）之後多半失效；等完這次會超過就不再試，直接當作失敗。
+    呼叫端不能握著資料庫交易（會等最多幾秒）；目前的呼叫端都在交易外（收件流程的 `_prefetch`、各處在提交後才 `deliver`）。
+    """
+    retries = 0
+    while True:
+        status, body = _post(path, payload, method)
+        if status != 0 or not body.get(_RETRY_KEY) or retries >= len(RETRY_WAITS):
+            return status, body, retries
+        wait = RETRY_WAITS[retries]
+        if retry_until_ms is not None and clock.now().timestamp() * 1000 + wait * 1000 > retry_until_ms:
+            return status, {**body, _TOKEN_EXPIRED_KEY: True}, retries
+        _sleep(wait)
+        retries += 1
 
 
 def _token() -> str:
@@ -155,13 +198,26 @@ def _deliver_one(item: Outgoing, enabled: bool) -> None:
         path, payload = "/v2/bot/message/reply", {"replyToken": item.reply_token, "messages": [message]}
     else:
         path, payload = "/v2/bot/message/push", {"to": item.to, "messages": [message]}
+    # 回覆的權杖過了 REPLY_MAX_AGE_SECONDS 多半就失效：重試等完會超過這個時間就不再試
+    retry_until_ms = None
+    if item.kind == "reply" and item.event_ms is not None:
+        retry_until_ms = item.event_ms + REPLY_MAX_AGE_SECONDS * 1000
     try:
-        status, body = _post(path, payload)
+        status, body, retries = _send(path, payload, retry_until_ms=retry_until_ms)
     except Exception as exc:  # 發話出口不能把錯誤丟回呼叫端（可能是收件迴圈或排程）
         return _log(item.kind, target, text, "failed", f"{type(exc).__name__}: {exc}"[:_DETAIL_BODY_LENGTH])
-    if 200 <= status < 300:
-        return _log(item.kind, target, text, "sent")
-    _log(item.kind, target, text, "failed", _describe_failure(status, body))
+    if 200 <= status < 300:  # 一則訊息只留一列紀錄：最後的結果；重試過的在 detail 註明
+        return _log(item.kind, target, text, "sent", f"連不上 LINE，重試 {retries} 次後送出" if retries else "")
+    _log(item.kind, target, text, "failed", _describe_failure(status, body) + _retry_note(retries, body))
+
+
+def _retry_note(retries: int, body: dict) -> str:
+    notes = []
+    if retries:
+        notes.append(f"已重試 {retries} 次")
+    if body.get(_TOKEN_EXPIRED_KEY):
+        notes.append("再等下去回覆權杖就失效了，不再重試")
+    return f"（{'；'.join(notes)}）" if notes else ""
 
 
 def _describe_failure(status: int, body: dict) -> str:
@@ -182,7 +238,7 @@ def _lookup(path: str, field: str) -> str:
     if not _token():
         return ""
     try:
-        status, body = _post(path, None, "GET")
+        status, body, _ = _send(path, None, "GET")  # 連不上也再試（讀取沒有副作用，ReadTimeout 也試）
     except Exception:
         return ""
     value = body.get(field, "") if 200 <= status < 300 else ""

@@ -23,6 +23,12 @@ _LINE_ENV = ("LINE_RELAY_URL", "LINE_RELAY_KEY", "LINE_POLL_SECONDS", "LINE_CHAN
 _next_ts = [1765000000000]
 
 
+@pytest.fixture(autouse=True)
+def _no_line_retry_wait(monkeypatch):
+    """連不上 LINE 時 `line_send` 會等 1、3 秒再重試；測試一律不真的等（要看等了多久的測試自己再換掉 `_sleep`）。"""
+    monkeypatch.setattr(line_send, "_sleep", lambda seconds: None)
+
+
 @pytest.fixture()
 def isolated_db(tmp_path, monkeypatch):
     """每個測試一個全新的暫存資料庫，關掉示範資料與背景執行緒，並清掉 LINE 相關環境變數。"""

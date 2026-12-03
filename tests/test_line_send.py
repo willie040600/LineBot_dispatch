@@ -1,7 +1,10 @@
 """LINE 發話統一出口（回覆、推播、總開關、紀錄）的測試（全為虛構資料）。"""
 from __future__ import annotations
 
+from datetime import timedelta
+
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app import clock, db, line_send, main
@@ -225,6 +228,136 @@ def test_post_network_error_returns_status_zero_and_token_from_env(isolated_db, 
     row = _outbox()[-1]
     assert row["status"] == "failed"
     assert "ConnectError" in row["detail"]
+
+
+# ---------------------------------------------------------------- 連不上 LINE（DNS、連線）時重試
+DNS_FAILURE = "[Errno 11002] getaddrinfo failed"
+_REAL_CLIENT = httpx.Client
+
+
+def _fake_line(monkeypatch, outcomes: list) -> tuple[list[httpx.Request], list[float]]:
+    """httpx 換成依序回應 `outcomes` 的假連線：例外就丟出、數字就回那個 HTTP 狀態碼（內容是 groupName）。
+    回傳 (每次請求, 每次重試前等的秒數)；等待不真的睡。"""
+    seen: list[httpx.Request] = []
+    queue = list(outcomes)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        item = queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return httpx.Response(item, json={"groupName": "測試群"})
+
+    real_client = _REAL_CLIENT  # 同一個測試可以呼叫好幾次，不能拿「已經被換掉的」Client 再包一層
+    monkeypatch.setattr(line_send.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    waits: list[float] = []
+    monkeypatch.setattr(line_send, "_sleep", waits.append)
+    return seen, waits
+
+
+def test_connect_errors_are_retried_and_outbox_records_the_final_outcome(isolated_db, monkeypatch):
+    _enable(monkeypatch)
+    seen, waits = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE), httpx.ConnectError(DNS_FAILURE), 200])
+
+    line_send.deliver([Outgoing("push", "hi", to="U1")])
+
+    assert len(seen) == 3 and waits == [1.0, 3.0]
+    [row] = _outbox()  # 一則訊息只留一列：最後的結果
+    assert row["status"] == "sent" and "重試 2 次" in row["detail"]
+
+
+def test_connect_errors_three_times_in_a_row_fail_after_two_retries(isolated_db, monkeypatch):
+    _enable(monkeypatch)
+    seen, waits = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 3)
+
+    line_send.deliver([Outgoing("push", "hi", to="U1")])
+
+    assert len(seen) == 3 and waits == [1.0, 3.0]  # 第一次加上最多再試 2 次，不會一直試
+    [row] = _outbox()
+    assert row["status"] == "failed"
+    assert "連線失敗" in row["detail"] and "getaddrinfo" in row["detail"] and "重試 2 次" in row["detail"]
+
+
+def test_connect_timeout_is_retried(isolated_db, monkeypatch):
+    _enable(monkeypatch)
+    seen, waits = _fake_line(monkeypatch, [httpx.ConnectTimeout("逾時"), 200])
+
+    line_send.deliver([Outgoing("push", "hi", to="U1")])
+
+    assert len(seen) == 2 and waits == [1.0]
+    assert [r["status"] for r in _outbox()] == ["sent"]
+
+
+@pytest.mark.parametrize("status", [400, 429, 500, 503])
+def test_any_http_response_is_never_retried(isolated_db, monkeypatch, status):
+    # LINE 已經回了話（不論幾號）：請求到了對方，重試可能讓同一句話發兩次
+    _enable(monkeypatch)
+    seen, waits = _fake_line(monkeypatch, [status, 200])
+
+    line_send.deliver([Outgoing("push", "hi", to="U1")])
+
+    assert len(seen) == 1 and waits == []
+    [row] = _outbox()
+    assert row["status"] == "failed" and row["detail"].startswith(f"{status} ") and "重試" not in row["detail"]
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("等回應逾時"), httpx.WriteTimeout("送出逾時")])
+@pytest.mark.parametrize("kind", ["push", "reply"])
+def test_post_is_not_retried_after_the_request_may_have_reached_line(isolated_db, monkeypatch, error, kind):
+    # 送出後逾時：LINE 可能已經處理了，再送一次會變成同一句話發兩次
+    _enable(monkeypatch)
+    seen, waits = _fake_line(monkeypatch, [error, 200])
+    message = Outgoing("push", "hi", to="U1") if kind == "push" else Outgoing("reply", "hi", reply_token="rt-1")
+
+    line_send.deliver([message])
+
+    assert len(seen) == 1 and waits == []
+    [row] = _outbox()
+    assert row["status"] == "failed" and "重試" not in row["detail"]
+
+
+def test_reply_stops_retrying_when_the_token_would_be_too_old(isolated_db, monkeypatch):
+    _enable(monkeypatch)
+    seen, waits = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 3)
+    with clock.at("2026-12-03T10:00:00"):
+        def sleep_and_advance(seconds: float) -> None:
+            waits.append(seconds)
+            clock._override.set(clock.now() + timedelta(seconds=seconds))
+
+        monkeypatch.setattr(line_send, "_sleep", sleep_and_advance)
+        event_ms = _now_ms() - 48_000  # 收到 48 秒了，上限 50 秒
+
+        line_send.deliver([Outgoing("reply", "hi", reply_token="rt-1", event_ms=event_ms)])
+
+    # 第一次（48 秒）失敗，等 1 秒（49 秒）再試；再等 3 秒會是 52 秒、權杖多半失效了，就不等了
+    assert len(seen) == 2 and waits == [1.0]
+    [row] = _outbox()
+    assert row["status"] == "failed" and "連線失敗" in row["detail"] and "重試 1 次" in row["detail"]
+    assert "回覆權杖" in row["detail"]  # 說明為什麼沒有試滿
+
+    # 已經超過上限的回覆照舊直接略過（不送也不重試）
+    seen.clear()
+    with clock.at("2026-12-03T10:05:00"):
+        stale_ms = _now_ms() - (line_send.REPLY_MAX_AGE_SECONDS + 1) * 1000
+        line_send.deliver([Outgoing("reply", "太晚", reply_token="rt-2", event_ms=stale_ms)])
+    assert seen == [] and _outbox()[-1]["status"] == "stale_skipped"
+
+
+def test_name_lookup_retries_connect_errors_and_read_timeouts(isolated_db, monkeypatch):
+    monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "test-token")
+    seen, waits = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE), httpx.ReadTimeout("逾時"), 200])
+
+    assert line_send.group_name("Cg1") == "測試群"  # 讀取（GET）重複送出不會有副作用，ReadTimeout 也可以再試
+    assert len(seen) == 3 and waits == [1.0, 3.0]
+    assert [r.method for r in seen] == ["GET"] * 3
+
+    seen2, waits2 = _fake_line(monkeypatch, [httpx.ConnectError(DNS_FAILURE)] * 3)
+    assert line_send.group_name("Cg1") == ""  # 試滿還是連不上：回空字串，不丟例外
+    assert len(seen2) == 3 and waits2 == [1.0, 3.0]
+
+    seen3, waits3 = _fake_line(monkeypatch, [404, 200])
+    assert line_send.member_name("Cg1", "U1") == ""  # 對方回了話（404）就不再試
+    assert len(seen3) == 1 and waits3 == []
 
 
 def test_group_and_member_name_lookup(isolated_db, monkeypatch):

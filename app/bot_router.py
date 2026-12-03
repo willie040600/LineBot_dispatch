@@ -5,7 +5,10 @@
 
 規則順序照 `程式碼.js:226-257`（spec 5.3 的表格）。`route()` 回 None 代表「機器人不處理」，
 交回看板原本的收件規則（回覆提示、提到單號、進收件匣或只留紀錄）。
-還沒實作的種類先留位置並回 None，維持現在的看板行為：asus_excel／forwarded_excel（Task 12）。
+
+asus_excel／forwarded_excel（F1／F3）：華碩群貼的 Excel（設定「華碩建單來源」是 Excel 時；是「文字」就照一般檔案進收件匣），
+和派車人貼在大／小車群的 Excel。都先在交易外下載檔案（`needs_media`），`execute` 再照「設定」的欄位名稱直接讀、直接寫看板
+（`asus_excel`，不跑 AI，所以同一個交易做完）。舊機器人讀完不回覆，讀不到欄位才通知提醒對象，這裡一樣。
 
 driver_done／driver_ack（F6）：大／小車群裡不是派車人的人說「完成／結束／空車」或整句「收到／OK」。
 發話人要有 userId 才分得出是誰（沒有就不算司機回報）；不在司機名單裡的人，收件流程會先在交易外查 LINE 暱稱，
@@ -70,8 +73,8 @@ def route(conn: sqlite3.Connection, n: dict[str, Any], role: str) -> Decision | 
         return Decision("cancel", "取消：回覆原訊息") if "【取消】" in text else Decision("change", "異動：回覆原訊息")
 
     if role in ("華碩", "專車"):
-        if role == "華碩" and is_excel:
-            return None  # F1 華碩 Excel：Task 12 接在這裡（asus_excel）
+        if role == "華碩" and is_excel and settings.get("華碩建單來源", conn) == "Excel":
+            return Decision("asus_excel", f"華碩 Excel「{n['file_name']}」，照設定的欄位名稱建單", needs_media=True)  # F1
         if is_media:
             return Decision("media_inbox", "圖片或檔案，請人工轉單", needs_media=True)
         if role == "華碩" and _ASUS_SUMMARY_RE.search(text) and settings.get("華碩建單來源", conn) != "文字":
@@ -88,7 +91,7 @@ def route(conn: sqlite3.Connection, n: dict[str, Any], role: str) -> Decision | 
     if role in ("大車", "小車"):
         is_dispatcher = bool(n["user_id"]) and n["user_id"] in settings.ids("派車人ID", conn)
         if is_dispatcher and is_excel:
-            return None  # F3 轉貼華碩 Excel：Task 12 接在這裡（forwarded_excel）
+            return Decision("forwarded_excel", f"轉貼華碩 Excel「{n['file_name']}」", needs_media=True)  # F3
         if not text:
             return None
         if n["user_id"] and not is_dispatcher:  # 沒有 userId 分不出是哪位司機，不算司機回報
@@ -118,6 +121,8 @@ def execute(
         return _execute_change(conn, n, decision.kind)
     if decision.kind in ("driver_done", "driver_ack"):
         return _execute_driver_report(conn, n, decision.kind, member_name)
+    if decision.kind in ("asus_excel", "forwarded_excel"):
+        return _execute_excel(conn, n, decision.kind, media)
     if decision.kind in _JOB_TYPES:
         role = _group_role(conn, n["group_id"])
         job_id = ai_jobs.enqueue(
@@ -186,6 +191,40 @@ def _execute_driver_report(
     else:
         note = f"{driver} 回報空車（手上沒有待結的車次）"
     return note, _reply(n, dispatch.unassigned_reply(conn, driver, today))
+
+
+def _execute_excel(
+    conn: sqlite3.Connection, n: dict[str, Any], kind: str, media: dict[str, Any] | None
+) -> tuple[str, list[Outgoing]]:
+    """F1／F3：照「設定」的欄位名稱讀 Excel，asus_excel 建單或更新、forwarded_excel 把對到的單設成這一群的車隊。
+
+    檔案是收件流程在交易外下載好的（`media`）；沒下載到、檔案打不開（含舊的 .xls）、找不到欄位都通知提醒對象，
+    事件仍然結案（這則訊息不會重收）。成功不回覆（舊機器人如此）。
+    """
+    from . import asus_excel  # 放在函式裡：頂端 import 會繞成圈（asus_excel → service → line_ingest → bot_router）
+
+    name = n["file_name"]
+    data = media.get("data") if media else None
+    if data is None:
+        reason = (media or {}).get("error") or "附件未下載，請到群組查看原檔"
+        return f"Excel：沒有下載到檔案：{reason}", [Outgoing("notify", f"Excel「{name}」沒有讀到：{reason}")]
+    trips = asus_excel.read_trips(
+        data, asus_excel.settings_cols(conn), clock.today(), settings.get("華碩日期順延", conn) == "是")
+    if trips is None:
+        note = "Excel：找不到欄位" + ("（.xls 舊格式讀不了，要另存成 .xlsx）" if name.lower().endswith(".xls") else "")
+        return note, [Outgoing("notify", asus_excel.fail_notice(name))]
+
+    if kind == "asus_excel":
+        order_nos = asus_excel.upsert_orders(conn, trips, n["message_id"], name)
+        return ("華碩 Excel：" + "、".join(order_nos) if order_nos else "華碩 Excel：沒有讀到任何趟次"), []
+
+    fleet = _group_role(conn, n["group_id"])
+    missed: list[dict[str, Any]] = []
+    order_nos = asus_excel.apply_forwarded(conn, trips, fleet, missed)
+    missed_text = "、".join(f"{t['customer']}（{t['date']}）" for t in missed)
+    if not order_nos:
+        return "華碩 Excel：沒對到單" + (f"：{missed_text}" if missed else ""), []
+    return f"華碩 Excel 轉到{fleet}：" + "、".join(order_nos) + (f"；沒對到：{missed_text}" if missed else ""), []
 
 
 def _driver_name(conn: sqlite3.Connection, user_id: str, member_name: str) -> str:

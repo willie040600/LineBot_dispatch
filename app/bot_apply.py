@@ -99,6 +99,17 @@ def order_fields(x: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def verify_options(conn: sqlite3.Connection) -> dict[str, Any]:
+    """核對模式（spec 5.7）→ 建單用的兩個選項：自動放行時，沒有紅燈的單直接進待派車，核對人記「自動放行」。
+
+    AI 讀單（`handle_order_job`）和華碩 Excel 建單（`asus_excel.upsert_orders`）共用，規則只在這裡一份。
+    """
+    return {
+        "auto_verify_if_clean": settings.get("核對模式", conn) == "自動放行",
+        "auto_verify_actor": AUTO_RELEASE_ACTOR,
+    }
+
+
 def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
     """AI 讀單 → 一則訊息有幾趟就建幾張單（共用同一個 source_message_id），全部在同一個交易裡。"""
     result = bot_ai.read_orders(job["text"], job["group_role"], clock.today())
@@ -107,7 +118,7 @@ def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
     with db.transaction() as conn:
         if not ai_jobs.finish_in(conn, job["id"], "沒有讀到訂單" if not trips else "建單中"):
             return []  # 工作已被別條路徑結案，不重複建單
-        auto_release = settings.get("核對模式", conn) == "自動放行"
+        verify = verify_options(conn)
         order_nos = []
         for x in trips:
             # 先順延再存 ai_original_json：順延是設定決定的固定規則，不是 AI 讀錯；
@@ -117,8 +128,7 @@ def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
             data = {
                 **fields,
                 "ai_original_json": json.dumps(fields, ensure_ascii=False),
-                "auto_verify_if_clean": auto_release,
-                "auto_verify_actor": AUTO_RELEASE_ACTOR,
+                **verify,
             }
             order_id = service.create_order_in(conn, data, BOT_ACTOR)
             row = db.one(conn, "SELECT order_no FROM orders WHERE id = ?", (order_id,))

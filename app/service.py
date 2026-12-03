@@ -532,62 +532,85 @@ def _sync_order_status_from_trips(conn: sqlite3.Connection, order_id: int) -> No
 
 # ---------------------------------------------------------------- 訂單 CRUD
 def create_order(data: dict[str, Any], actor: str = "內勤調度員") -> dict[str, Any]:
-    now_str = clock.now_iso()
-    bdate = str(data.get("business_date") or clock.today().isoformat())
     with db.transaction() as conn:
-        seq, order_no = _next_order_seq(conn, bdate)
-        post_1630 = _post_1630_fields(conn, now_str)
-        order_id = db.insert(conn, "orders", {
-            "order_no": order_no,
-            "business_date": bdate,
-            "seq": seq,
-            "version": 1,
-            "status": "pending_verify",
-            "customer": str(data.get("customer") or "").strip(),
-            "origin": str(data.get("origin") or "").strip(),
-            "destination": str(data.get("destination") or "").strip(),
-            "ship_date": _clean_date(data.get("ship_date")),
-            "return_date": _clean_date(data.get("return_date")),
-            "date_text": str(data.get("date_text") or "").strip(),
-            "fleet_type": str(data.get("fleet_type") or "未指定").strip() or "未指定",
-            "stated_weight": tu.to_number(data.get("stated_weight")),
-            "stated_pieces": tu.to_number(data.get("stated_pieces")),
-            "pallet_text": str(data.get("pallet_text") or "").strip(),
-            "note": str(data.get("note") or "").strip(),
-            "internal_note": str(data.get("internal_note") or "").strip(),
-            "source": str(data.get("source") or "manual").strip(),
-            "source_text": str(data.get("source_text") or ""),
-            "attachment_id": data.get("attachment_id"),
-            "guardrails_json": "[]",
-            "verified": 0,
-            "verified_by": "",
-            "verified_at": None,
-            **post_1630,
-            "created_at": now_str,
-            "updated_at": now_str,
-        })
-        if items := data.get("items"):
-            _replace_items(conn, order_id, items)
-
-        findings = _recompute_guardrails(conn, order_id)
-        if data.get("auto_verify_if_clean") and not guardrails.unresolved_reds(findings):
-            db.update(conn, "orders", order_id, {
-                "status": "ready_dispatch",
-                "verified": 1,
-                "verified_by": actor,
-                "verified_at": now_str,
-            })
-
-        detail = f"建立訂單 {order_no} v1（來源：{data.get('source') or 'manual'}）"
-        if post_1630:
-            detail += "［16:30 快照後新增］"
-        db.audit(conn, "order_created", actor, detail, order_id=order_id)
-        if line_event_id := str(data.get("line_event_id") or "").strip():
-            # 與建單同一個交易：訊息已被別人轉過單就整筆復原，不會重複建單。
-            line_ingest.mark_converted_in(conn, line_event_id, order_id, actor)
+        order_id = create_order_in(conn, data, actor)
         row = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
         assert row is not None
         return _hydrate_order(conn, row, include_audit=True)
+
+
+def create_order_in(conn: sqlite3.Connection, data: dict[str, Any], actor: str) -> int:
+    """在呼叫端的交易裡建一張單，回傳 order_id（LINE 機器人一則訊息建好幾張單時共用同一個交易）。
+
+    `auto_verify_if_clean`：沒有紅燈就直接核對放行到「待派車」；有紅燈照樣停在待核對。
+    `auto_verify_actor`：真的自動放行時，核對人與建單紀錄改記這個名字（例如「自動放行」）。
+    """
+    now_str = clock.now_iso()
+    bdate = str(data.get("business_date") or clock.today().isoformat())
+    seq, order_no = _next_order_seq(conn, bdate)
+    post_1630 = _post_1630_fields(conn, now_str)
+    order_id = db.insert(conn, "orders", {
+        "order_no": order_no,
+        "business_date": bdate,
+        "seq": seq,
+        "version": 1,
+        "status": "pending_verify",
+        "customer": str(data.get("customer") or "").strip(),
+        "origin": str(data.get("origin") or "").strip(),
+        "destination": str(data.get("destination") or "").strip(),
+        "ship_date": _clean_date(data.get("ship_date")),
+        "return_date": _clean_date(data.get("return_date")),
+        "date_text": str(data.get("date_text") or "").strip(),
+        "fleet_type": str(data.get("fleet_type") or "未指定").strip() or "未指定",
+        "stated_weight": tu.to_number(data.get("stated_weight")),
+        "stated_pieces": tu.to_number(data.get("stated_pieces")),
+        "pallet_text": str(data.get("pallet_text") or "").strip(),
+        "note": str(data.get("note") or "").strip(),
+        "internal_note": str(data.get("internal_note") or "").strip(),
+        "source": str(data.get("source") or "manual").strip(),
+        "source_text": str(data.get("source_text") or ""),
+        "attachment_id": data.get("attachment_id"),
+        # 併入 LINE 機器人後的欄位（手動建單沒帶就是空白）
+        "pickup_time": str(data.get("pickup_time") or "").strip(),
+        "delivery_date": _clean_date(data.get("delivery_date")),
+        "delivery_time": str(data.get("delivery_time") or "").strip(),
+        "quantity_text": str(data.get("quantity_text") or "").strip(),
+        "urgent": 1 if data.get("urgent") else 0,
+        "missing_fields": str(data.get("missing_fields") or "").strip(),
+        "source_group_role": str(data.get("source_group_role") or "").strip(),
+        "source_message_id": str(data.get("source_message_id") or "").strip(),
+        "source_user_id": str(data.get("source_user_id") or "").strip(),
+        "created_by": str(data.get("created_by") or "manual").strip() or "manual",
+        "ai_original_json": str(data.get("ai_original_json") or ""),
+        "guardrails_json": "[]",
+        "verified": 0,
+        "verified_by": "",
+        "verified_at": None,
+        **post_1630,
+        "created_at": now_str,
+        "updated_at": now_str,
+    })
+    if items := data.get("items"):
+        _replace_items(conn, order_id, items)
+
+    findings = _recompute_guardrails(conn, order_id)
+    if data.get("auto_verify_if_clean") and not guardrails.unresolved_reds(findings):
+        actor = str(data.get("auto_verify_actor") or actor)
+        db.update(conn, "orders", order_id, {
+            "status": "ready_dispatch",
+            "verified": 1,
+            "verified_by": actor,
+            "verified_at": now_str,
+        })
+
+    detail = f"建立訂單 {order_no} v1（來源：{data.get('source') or 'manual'}）"
+    if post_1630:
+        detail += "［16:30 快照後新增］"
+    db.audit(conn, "order_created", actor, detail, order_id=order_id)
+    if line_event_id := str(data.get("line_event_id") or "").strip():
+        # 與建單同一個交易：訊息已被別人轉過單就整筆復原，不會重複建單。
+        line_ingest.mark_converted_in(conn, line_event_id, order_id, actor)
+    return order_id
 
 
 def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度員") -> dict[str, Any]:
@@ -608,6 +631,7 @@ def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度
             "customer", "origin", "destination", "ship_date", "return_date",
             "date_text", "fleet_type", "stated_weight", "stated_pieces",
             "pallet_text", "note", "internal_note",
+            "pickup_time", "delivery_date", "delivery_time", "quantity_text", "urgent",
         )
         updates: dict[str, Any] = {}
         material_changed = False
@@ -616,8 +640,10 @@ def update_order(order_id: int, data: dict[str, Any], actor: str = "內勤調度
                 val = data[field]
                 if field in ("stated_weight", "stated_pieces"):
                     val = tu.to_number(val)
-                elif field in ("ship_date", "return_date"):
+                elif field in ("ship_date", "return_date", "delivery_date"):
                     val = _clean_date(val)
+                elif field == "urgent":
+                    val = 1 if val else 0
                 else:
                     val = str(val or "").strip()
                 if val != row.get(field):

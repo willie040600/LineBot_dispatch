@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import ai_draft, ai_jobs, clock, db, drivers, line_ingest, line_relay, line_send, parsers, seed, service, settings
+from . import bot_apply  # noqa: F401  import 時註冊 AI 讀單工作的處理程式（ai_jobs.HANDLERS['order']）
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -103,6 +104,11 @@ class OrderCreatePayload(BaseModel):
     source: str = "manual"
     source_text: str = ""
     attachment_id: int | None = None
+    pickup_time: str = ""
+    delivery_date: str | None = None
+    delivery_time: str = ""
+    quantity_text: str = ""
+    urgent: bool = False
     items: list[ItemPayload] = Field(default_factory=list)
     # 由 LINE 收件匣一鍵轉單時帶入；建單與標記已轉單在同一個交易完成。
     line_event_id: str | None = None
@@ -123,6 +129,11 @@ class OrderUpdatePayload(BaseModel):
     pallet_text: str | None = None
     note: str | None = None
     internal_note: str | None = None
+    pickup_time: str | None = None
+    delivery_date: str | None = None
+    delivery_time: str | None = None
+    quantity_text: str | None = None
+    urgent: bool | None = None
     items: list[ItemPayload] | None = None
     actor: str = "內勤調度員"
 
@@ -205,7 +216,7 @@ class VersionedActorPayload(ActorPayload):
 
 class LineGroupPayload(BaseModel):
     name: str | None = Field(default=None, max_length=60)
-    role: Literal["ignored", "專車", "客戶", "大車", "小車"] | None = None
+    role: Literal["ignored", "華碩", "專車", "客戶", "大車", "小車"] | None = None
     actor: str = "內勤調度員"
 
 

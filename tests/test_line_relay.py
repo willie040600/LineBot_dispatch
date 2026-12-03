@@ -20,6 +20,8 @@ ORDER_TEXT = (
     "2. 控制箱 4板 1,200kg\n"
     "總重：2,100kg"
 )
+# 不含 ORDER_WORDS 的一般訊息：專車群的叫車文字現在由機器人排 AI 讀單（狀態 auto），這種訊息才照舊進收件匣。
+CHAT_TEXT = "明天上午有一趟測試甲倉到測試乙倉，麻煩安排"
 
 
 @pytest.fixture(autouse=True)
@@ -109,7 +111,7 @@ def test_active_group_text_enters_pending_and_duplicates_are_skipped(client):
     assert client.patch(f"/api/line/groups/{GROUP}", json={"role": "老闆"}).status_code == 422
     assert client.patch("/api/line/groups/Cmissing", json={"role": "專車"}).status_code == 404
 
-    ev = text_event("e-order", ORDER_TEXT)
+    ev = text_event("e-order", CHAT_TEXT)
     first = line_ingest.ingest_line_events([ev])
     assert first["pending"] == 1 and first["processed_ids"] == ["e-order"]
     again = line_ingest.ingest_line_events([ev, {"event_id": "e-order", "received_at": "2026-12-01T01:00:00Z", "event": ev}])
@@ -220,7 +222,7 @@ def test_board_refreshes_when_line_message_arrives(client):
 
 # ---------------------------------------------------------------- 一鍵轉單
 def test_one_click_convert_goes_through_guardrails_and_marks_event(client):
-    set_role(role="大車")
+    set_role(role="客戶")  # 大車群非派車人的叫車文字改由機器人自動建單；客戶群的文字仍進收件匣一鍵轉單
     line_ingest.ingest_line_events([text_event("e-conv", ORDER_TEXT, msg_id="m-conv")])
 
     res = client.post("/api/line/events/e-conv/draft")
@@ -342,7 +344,7 @@ def _relay_transport(batches: list[list[dict]], acked: list[list[str]], *, key: 
 
 def test_puller_cycle_ingests_and_acks_exact_ids():
     set_role()
-    e1, e2 = text_event("r-1", ORDER_TEXT), text_event("r-2", "第二則")
+    e1, e2 = text_event("r-1", CHAT_TEXT), text_event("r-2", "第二則")
     wrap = lambda e: {"event_id": e["webhookEventId"], "received_at": "2026-12-01T01:00:00.000Z", "event": e}
     batches = [[wrap(e1), wrap(e2), {"event_id": "r-broken", "received_at": "x", "event": None}], [wrap(e1)]]
     acked: list[list[str]] = []

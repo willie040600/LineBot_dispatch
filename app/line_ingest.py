@@ -5,8 +5,9 @@
 2. 看板產生的「#單號 v版本」訊息被貼回群組 → 防迴圈，不進收件匣，只綁定到該單。
 3. 有人「回覆」已綁定的訊息，或訊息裡提到某張單號 → 該單亮「新 LINE 回覆」，
    但絕不改訂單狀態與版本，所以不會跟正在改單的同事衝突。
-4. 已設定角色的群組（專車／客戶／大車／小車）傳來的文字、圖片、檔案 → 進收件匣待轉單。
-5. 其他（未設定群組、貼圖、加入群組等事件）→ 只留紀錄。
+4. LINE 機器人的規則（`bot_router.route`，例如叫車文字排 AI 讀單）→ 狀態 `auto`，不進收件匣。
+5. 已設定角色的群組（華碩／專車／客戶／大車／小車）其他的文字、圖片、檔案 → 進收件匣待轉單。
+6. 其他（未設定群組、貼圖、加入群組等事件）→ 只留紀錄；機器人被加入群組時記下群組名稱。
 """
 from __future__ import annotations
 
@@ -22,12 +23,12 @@ from typing import Any
 
 import httpx
 
-from . import ai_draft, clock, db, guardrails, parsers
+from . import ai_draft, bot_router, clock, db, guardrails, line_send, parsers
 from . import textutil as tu
 
 logger = logging.getLogger(__name__)
 
-ACTIVE_ROLES = ("專車", "客戶", "大車", "小車")
+ACTIVE_ROLES = ("華碩", "專車", "客戶", "大車", "小車")
 GROUP_ROLES = ("ignored", *ACTIVE_ROLES)
 INTAKE_TYPES = ("text", "image", "file")
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
@@ -50,7 +51,8 @@ _EVENT_LABELS = {
 _MESSAGE_LABELS = {"image": "[圖片]", "sticker": "[貼圖]", "video": "[影片]", "audio": "[語音]", "location": "[位置]"}
 
 DEMO_GROUP_ID = "C-demo-taisong-truck"
-DEMO_GROUP_NAME = "示範｜專車叫車群"
+# 示範群用「客戶」角色：專車群的叫車文字現在會直接交給 AI 讀單，客戶群的文字才會進收件匣示範一鍵轉單。
+DEMO_GROUP_NAME = "示範｜客戶叫車群"
 DEMO_ORDER_NO = "#1201-001"
 
 
@@ -115,8 +117,10 @@ def _normalize(item: Any) -> dict[str, Any] | None:
         "invalid": False,
         "event_id": event_id[:200],
         "event_type": event_type,
+        "source_type": str(source.get("type") or ""),
         "group_id": str(source.get("groupId") or source.get("roomId") or ""),
         "user_id": str(source.get("userId") or ""),
+        "reply_token": str(event.get("replyToken") or ""),
         "message_id": str(message.get("id") or ""),
         "quoted_message_id": str(message.get("quotedMessageId") or ""),
         "msg_type": msg_type,
@@ -151,19 +155,25 @@ def _group_role(conn: sqlite3.Connection, group_id: str) -> str:
 
 
 def _classify(conn: sqlite3.Connection, n: dict[str, Any]) -> dict[str, Any]:
-    """回傳 {status, order, note, bind}；order 為要綁定或亮提示的訂單。"""
+    """回傳 {status, order, note, bind, decision}；order 為要綁定或亮提示的訂單，decision 是機器人的判斷。"""
     if n["event_type"] != "message":
-        return {"status": "ignored", "order": None, "note": "非訊息事件，僅留紀錄", "bind": ""}
+        return {"status": "ignored", "order": None, "note": "非訊息事件，僅留紀錄", "bind": "", "decision": None}
 
     text = n["raw_text"] if n["msg_type"] == "text" else ""
     echoed = _orders_in(conn, _ECHO_RE, text) if text else []
     if len(echoed) == 1:
         order = echoed[0]
-        return {"status": "bound_order", "order": order, "bind": "echo",
+        return {"status": "bound_order", "order": order, "bind": "echo", "decision": None,
                 "note": f"防迴圈：看板產生的 {order['order_no']} 訊息貼回群組，已自動綁定該單，不進收件匣"}
     if len(echoed) > 1:
-        return {"status": "bound_order", "order": None, "bind": "",
+        return {"status": "bound_order", "order": None, "bind": "", "decision": None,
                 "note": f"防迴圈：訊息含 {len(echoed)} 張單號（例如總表），只過濾、不綁定單一訂單"}
+
+    role = _group_role(conn, n["group_id"])
+    decision = bot_router.route(conn, n, role)
+    if decision and decision.kind != "media_inbox":
+        return {"status": "auto", "order": None, "bind": "", "note": decision.note, "decision": decision}
+    # media_inbox 照看板原本的規則走：回覆已綁單的訊息只亮提示，其他進收件匣。
 
     if n["quoted_message_id"]:
         row = db.one(
@@ -173,24 +183,23 @@ def _classify(conn: sqlite3.Connection, n: dict[str, Any]) -> dict[str, Any]:
             (n["quoted_message_id"],),
         )
         if row:
-            return {"status": "reply_noted", "order": row, "bind": "reply",
+            return {"status": "reply_noted", "order": row, "bind": "reply", "decision": None,
                     "note": f"回覆了 {row['order_no']} 的訊息"}
 
     mentioned = _orders_in(conn, _ORDER_NO_RE, text) if text else []
     if len(mentioned) == 1:
         order = mentioned[0]
-        return {"status": "reply_noted", "order": order, "bind": "mention",
+        return {"status": "reply_noted", "order": order, "bind": "mention", "decision": None,
                 "note": f"訊息提到 {order['order_no']}"}
 
-    role = _group_role(conn, n["group_id"])
     if role in ACTIVE_ROLES and n["msg_type"] in INTAKE_TYPES:
         note = f"訊息提到多張單號（{len(mentioned)} 張），請人工判斷" if len(mentioned) > 1 else ""
-        return {"status": "pending", "order": None, "bind": "", "note": note}
+        return {"status": "pending", "order": None, "bind": "", "note": note, "decision": decision}
     if role not in ACTIVE_ROLES:
         note = "未設定群組預設忽略、僅留紀錄" if n["group_id"] else "非群組訊息，僅留紀錄"
     else:
         note = "貼圖或其他訊息類型不進收件匣"
-    return {"status": "ignored", "order": None, "bind": "", "note": note}
+    return {"status": "ignored", "order": None, "bind": "", "note": note, "decision": None}
 
 
 def _event_exists(conn: sqlite3.Connection, event_id: str) -> bool:
@@ -238,19 +247,29 @@ def _download_media(n: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- 收件主流程
-def _store_event(n: dict[str, Any], media: dict[str, Any] | None) -> str | None:
-    """單一事件一個交易；已處理過回傳 None。"""
+def _store_event(n: dict[str, Any], media: dict[str, Any] | None, *,
+                 member_name: str = "", group_name: str = "") -> tuple[str | None, list[line_send.Outgoing]]:
+    """單一事件一個交易；回傳 (狀態, 交易提交後要發的 LINE 訊息)，已處理過回傳 (None, [])。
+
+    media／member_name／group_name 都是呼叫端在交易外先查好的（連 LINE 不能放在資料庫鎖裡）。
+    """
     now_str = clock.now_iso()
+    outgoing: list[line_send.Outgoing] = []
     with db.transaction() as conn:
         if _event_exists(conn, n["event_id"]):
-            return None
+            return None, []
         if n["group_id"]:
+            # 群組名稱只在還沒取名時填入（機器人被加入群組時查到的名稱），不蓋掉內勤自己改的名字；角色維持原樣。
             conn.execute(
-                "INSERT OR IGNORE INTO line_groups (group_id, name, role, updated_at) VALUES (?, '', 'ignored', ?)",
-                (n["group_id"], now_str),
+                "INSERT INTO line_groups (group_id, name, role, updated_at) VALUES (?, ?, 'ignored', ?) "
+                "ON CONFLICT(group_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at "
+                "WHERE line_groups.name = '' AND excluded.name != ''",
+                (n["group_id"], group_name[:60], now_str),
             )
         decision = _classify(conn, n)
         status, order, note = decision["status"], decision["order"], decision["note"]
+        if status == "auto":
+            note, outgoing = bot_router.execute(conn, n, decision["decision"], media, member_name)
 
         attachment_id = None
         if status == "pending" and n["msg_type"] in ("image", "file"):
@@ -294,7 +313,25 @@ def _store_event(n: dict[str, Any], media: dict[str, Any] | None) -> str | None:
             )
             db.audit(conn, "line_reply_received", "LINE 群組",
                      f"收到新的 LINE 回覆：{_snippet(n['raw_text'])}", order_id=order["id"])
-        return status
+    return status, outgoing
+
+
+def _prefetch(n: dict[str, Any], fetch_media: bool) -> dict[str, Any]:
+    """在資料庫鎖外面先做要連 LINE 的事：下載附件、查發話人名稱、機器人被加入時查群組名稱。"""
+    with db.reading() as conn:
+        if _event_exists(conn, n["event_id"]):
+            return {"media": None}
+        decided = _classify(conn, n)
+    bot = decided["decision"]
+    extra: dict[str, Any] = {"media": None}
+    wants_media = decided["status"] == "pending" or (bot is not None and bot.needs_media)
+    if fetch_media and wants_media and n["msg_type"] in ("image", "file") and n["message_id"]:
+        extra["media"] = _download_media(n)
+    if bot is not None and bot.needs_member_name:
+        extra["member_name"] = line_send.member_name(n["group_id"], n["user_id"])
+    if n["event_type"] == "join" and n["source_type"] == "group":
+        extra["group_name"] = line_send.group_name(n["group_id"])
+    return extra
 
 
 def ingest_line_events(events: list[dict[str, Any]], *, fetch_media: bool = True) -> dict[str, Any]:
@@ -304,7 +341,7 @@ def ingest_line_events(events: list[dict[str, Any]], *, fetch_media: bool = True
     """
     result: dict[str, Any] = {
         "received": len(events or []), "inserted": 0, "duplicates": 0, "invalid": 0,
-        "pending": 0, "converted": 0, "bound_order": 0, "reply_noted": 0, "ignored": 0,
+        "pending": 0, "converted": 0, "bound_order": 0, "reply_noted": 0, "ignored": 0, "auto": 0,
         "processed_ids": [], "failed_ids": [],
     }
     normalized = []
@@ -323,17 +360,17 @@ def ingest_line_events(events: list[dict[str, Any]], *, fetch_media: bool = True
 
     for n in normalized:
         try:
-            media = None
-            if fetch_media and n["msg_type"] in ("image", "file") and n["message_id"]:
-                with db.reading() as conn:
-                    needs_media = not _event_exists(conn, n["event_id"]) and _classify(conn, n)["status"] == "pending"
-                if needs_media:
-                    media = _download_media(n)
-            status = _store_event(n, media)
+            extra = _prefetch(n, fetch_media)
+            status, outgoing = _store_event(n, extra.pop("media"), **extra)
         except Exception:
             logger.exception("LINE 事件 %s 寫入失敗，稍後重試", n["event_id"])
             result["failed_ids"].append(n["event_id"])
             break
+        # 事件已經提交才發話；deliver 自己會開寫入交易。送不出去只記 log，事件照樣確認，不會重收重建。
+        try:
+            line_send.deliver(outgoing)
+        except Exception:
+            logger.exception("LINE 事件 %s 的回覆送出失敗", n["event_id"])
         if status is None:
             result["duplicates"] += 1
         else:
@@ -387,7 +424,7 @@ def get_event(event_id: str) -> dict[str, Any]:
 def update_group(group_id: str, *, name: str | None = None, role: str | None = None,
                  actor: str = "內勤調度員") -> dict[str, Any]:
     if role is not None and role not in GROUP_ROLES:
-        raise db.AppError("群組角色請選擇：忽略、專車、客戶、大車或小車。")
+        raise db.AppError("群組角色請選擇：忽略、華碩、專車、客戶、大車或小車。")
     with db.transaction() as conn:
         row = db.one(conn, "SELECT * FROM line_groups WHERE group_id = ?", (group_id,))
         if not row:
@@ -523,8 +560,8 @@ def _ensure_demo_group() -> None:
     now_str = clock.now_iso()
     with db.transaction() as conn:
         conn.execute(
-            "INSERT INTO line_groups (group_id, name, role, updated_at) VALUES (?, ?, '專車', ?) "
-            "ON CONFLICT(group_id) DO UPDATE SET role = '專車', updated_at = excluded.updated_at",
+            "INSERT INTO line_groups (group_id, name, role, updated_at) VALUES (?, ?, '客戶', ?) "
+            "ON CONFLICT(group_id) DO UPDATE SET name = excluded.name, role = '客戶', updated_at = excluded.updated_at",
             (DEMO_GROUP_ID, DEMO_GROUP_NAME, now_str),
         )
 
@@ -560,7 +597,7 @@ def simulate_scenario(scenario: str) -> dict[str, Any]:
             "備註：上午 9 點前到倉"
         )
         result = ingest_line_events([_demo_event(text, user_id="U-demo-customer")], fetch_media=False)
-        message = "已模擬專車群收到叫車訊息（明細 1,800 kg 與總重 1,500 kg 不符），請到「待處理訊息」一鍵轉單。"
+        message = "已模擬客戶群收到叫車訊息（明細 1,800 kg 與總重 1,500 kg 不符），請到「待處理訊息」一鍵轉單。"
     elif scenario == "echo_loop":
         order_id = _demo_order_id()
         text = service.get_order_by_id(order_id, include_audit=False)["line_text"]

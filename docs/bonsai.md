@@ -45,6 +45,7 @@ Bonsai 的聊天模板預設開啟「思考」。實測沒關的時候，`max_to
 2. 或每次請求帶 `"chat_template_kwargs": {"enable_thinking": false}`（`tools/bonsai_smoke.py --no-think` 就是用這個）。
 
 之後任何呼叫這個伺服器的程式，只要是用 `start_bonsai.bat` 啟動的，不必另外處理；若用別的方式啟動伺服器，要用第 2 種。
+正式程式用的 `ai_draft.chat_json()` 兩種都做：每次請求都帶 `chat_template_kwargs.enable_thinking=false`，所以不管伺服器怎麼啟動都不會被思考吃光 token。
 
 ## 3. `response_format` 寫法（兩種都可用）
 
@@ -58,7 +59,7 @@ Bonsai 的聊天模板預設開啟「思考」。實測沒關的時候，`max_to
 {"type": "json_object", "schema": ORDER_SCHEMA}
 ```
 
-`ORDER_SCHEMA` 內容和機器人 `worker.py` 的一樣（`orders` 陣列，每筆有 `customer`、`pickup_date`、`pickup_time`、`pickup_place`、`delivery_date`、`delivery_time`、`delivery_place`、`quantity`、`notes`、`urgent`、`missing`），目前定義在 `tools/bonsai_smoke.py`。不帶 `response_format` 時，模型會自己發明欄位名稱（例如 `company`、`pickup.date`），所以正式呼叫一律要帶 schema。
+`ORDER_SCHEMA` 內容和機器人 `worker.py` 的一樣（`orders` 陣列，每筆有 `customer`、`pickup_date`、`pickup_time`、`pickup_place`、`delivery_date`、`delivery_time`、`delivery_place`、`quantity`、`notes`、`urgent`、`missing`），正式版在 `app/bot_ai.py`，冒煙測試腳本 `tools/bonsai_smoke.py` 另有一份相同的副本。不帶 `response_format` 時，模型會自己發明欄位名稱（例如 `company`、`pickup.date`），所以正式呼叫一律要帶 schema。
 
 ## 4. 實測數字
 
@@ -85,3 +86,41 @@ Bonsai 的聊天模板預設開啟「思考」。實測沒關的時候，`max_to
 3. 腳本不會啟動或關閉伺服器；用完在 `start_bonsai.bat` 視窗按 Ctrl+C。
 
 測試圖是用 Windows 內建字型畫的虛構內容（「範例貿易股份有限公司」、「範例路100號」等），沒有任何真實客戶資料。
+
+## 7. 讀單準確度（`tools/eval_orders.py`）
+
+評估日期：2026-12-03。方式：`tests/fixtures/order_messages.json` 的 14 則**虛構**叫車訊息（固定格式、KWE 表情格式、一則多趟、貨已在碼頭、今日臨時趟、華碩材積彙總、跨年日期、缺資料、3 則閒聊），每則都走正式的 `bot_ai.read_orders`（`ORDER_PROMPT` 原樣、`temperature 0`、json_schema、思考模式關閉，再經 `clean_orders` 修正），和標準答案逐欄比對（字串去掉空白後完全相同；`missing` 用集合比對）。
+
+```powershell
+start_bonsai.bat                                   # 另開視窗，等到出現 listening on
+.venv\Scripts\python tools\eval_orders.py --verbose
+```
+
+結果（RTX 5070 Ti Laptop 12 GB、`--ctx-size 4096`）：
+
+| 欄位 | 正確 | 正確率 |
+|---|---|---|
+| customer | 14/14 | 100% |
+| pickup_date | 13/14 | 92.9% |
+| pickup_time | 11/14 | 78.6% |
+| pickup_place | 13/14 | 92.9% |
+| delivery_date | 10/14 | 71.4% |
+| delivery_time | 12/14 | 85.7% |
+| delivery_place | 14/14 | 100% |
+| quantity | 14/14 | 100% |
+| notes | 14/14 | 100% |
+| urgent | 14/14 | 100% |
+| missing | 12/14 | 85.7% |
+| **全部欄位** | **141/154** | **91.6%** |
+
+- 筆數正確（該回幾筆就回幾筆，閒聊回 0 筆）：14/14；整則完全正確：7/14；AI 錯誤（連不上、輸出壞掉）：0/14。
+- 總耗時 37.8 秒，平均每則 2.7 秒（閒聊約 0.6 秒，單趟約 2.2 ~ 3.8 秒，2 趟的一則多趟 4.8 秒，3 趟的華碩彙總 5.2 秒）。
+- 答錯的 13 個欄位，依原因分：
+  - 原文沒寫交貨日期卻填了取貨日期（違反提示詞第 10 條）：3 個（KWE 表情格式 1、一則多趟 2）。
+  - 時間欄填進不是時間的字：5 個（「12/07」1 個、標籤字「提貨」「交貨」4 個）。`fix_time` 只擋「原文裡找不到的時間」，日期字串與標籤字都真的出現在原文，所以擋不住。
+  - 年份：2 個。今天 2026/12/03、原文「1/5」，模型寫 2026/01/05，沒有照第 1 條改成明年（取貨日期、交貨日期各 1）。
+  - `missing`：2 個，模型沒列出缺的「取貨地點」「交貨地點」。
+  - 字級錯誤：1 個，「龜山區」被讀成「龜區」。
+- 結論：客戶、貨量、交貨地點、急單、備註、筆數都很穩（取貨地點僅 1 個字級錯誤）；錯誤集中在「原文沒寫時該留空」與日期年份。這些是模型本身的限制，提示詞依指示原樣搬移沒有調整；之後要提升準確度，可以優先在 `clean_orders` 加規則（例如時間欄只留符合 `\d{1,2}:\d{2}` 或時段用語的值、交貨日期在原文找不到就清空、取貨日期早於今天很久就加一年），而不是改提示詞。
+- 這個評估只有 14 則、全是虛構資料，數字用來看大方向，不代表真實訊息的準確度；上線試跑時要用真實訊息再評估。
+

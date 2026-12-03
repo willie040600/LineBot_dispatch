@@ -1,0 +1,233 @@
+"""LINE 機器人的 AI 邏輯：讀叫車訊息（read_orders）與派車配對（match_dispatch）。
+
+從舊機器人 worker.py 原樣搬過來（提示詞、schema、修正規則都沒改），差別只有兩點：
+  1. AI 改成呼叫本機 Bonsai 27B（`ai_draft.chat_json`，不再用 Ollama）。
+  2. `match_dispatch` 回傳每張單的司機是 list（舊版用「、」連成一個字串）。
+本模組不碰資料庫、不送 LINE；AI 連不上丟 `ai_draft.AiUnavailable`、輸出不能用丟 `ai_draft.AiBadOutput`，
+由呼叫端（AI 佇列）決定重試或記失敗。
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import date
+from typing import Any
+
+from . import ai_draft
+
+# 訊息要有這些字才會交給 AI 讀單（原 Apps Script 程式碼.js 的 ORDER_WORDS，忽略大小寫）
+ORDER_WORDS = re.compile("客戶|取貨|提貨|交貨|到貨|配送|車種|車型|材積|簽單|板數|件數|KG|今日臨時趟", re.I)
+
+ORDER_PROMPT = """你是物流公司的派車助理。下面是 LINE 群組裡的一則訊息，請找出裡面所有「叫車趟次」，每一趟整理成 orders 裡的一筆。
+規則：
+1. 今天是 {TODAY}。訊息只寫月日時，年份用今年；如果那個月日已經過了很久，用明年。
+2. 日期一律寫成 YYYY/MM/DD。時間照原文抄，時間後面接的「前」「後」要一起保留，不要自己加字；原文沒寫時間就留空。
+3. 客戶、地點保留原文，不要改寫或縮寫；客戶名稱有底線分段的，底線後面的地區也要完整抄。
+4. 貨量照原文抄，不要自己合併或改寫，例如「送竹科4件，回貨8件」「2板」「4 件／9495 KG」。
+5. 只有原文真的寫了「急」「今日臨時趟」「今天要」這幾個字，urgent 才設為 true；沒寫就一律 false，不要從客戶名稱、貨量或其他字自己推測。
+6. 【群組】是華碩、而且訊息是「材積／簽單張數」彙總時：每一行經銷商（例如聯強、群聯、精技）就是一趟，customer 填經銷商名稱，quantity 填那一行的才數和張數，pickup_date 填彙總標題上的日期，地點留空。
+7. 一則訊息有好幾趟（不同日期、不同客戶，或分開寫的好幾組提貨、交貨），就拆成好幾筆。
+8. 閒聊、確認、回覆、照片說明不是叫車，orders 回傳空陣列。
+9. 缺「取貨日期、取貨地點、交貨地點」任一項，把缺的寫進 missing；華碩彙總不用列地點。
+10. 不知道的欄位留空字串，不要猜。訊息沒寫交貨日期或交貨時間，delivery_date、delivery_time 就留空，不要拿取貨日期或其他時間來填。
+11. 分清楚取貨和交貨：「提貨」「取貨」開頭的日期、時間、地點是 pickup；「到貨」「交貨」「送貨」「配送時間」「送達」開頭的是 delivery。
+12. 原文寫「貨已在碼頭」「貨已取」這類，代表不用再約取貨：配送時間要填在 delivery_date、delivery_time；pickup_time 照抄「貨已在碼頭」，pickup_date 填跟 delivery_date 同一天。
+13. notes 只抄原文裡的提醒（例如「來回趟」「需磅空車重及載貨重」「有1張簽單需簽回」），一字不改；原文沒有就留空，不可以自己加字（例如不可以自己寫「急」）。"""
+
+FIELDS = ["customer", "pickup_date", "pickup_time", "pickup_place", "delivery_date",
+          "delivery_time", "delivery_place", "quantity", "notes"]
+ORDER_ITEM = {"type": "object",
+              "properties": {**{f: {"type": "string"} for f in FIELDS},
+                             "urgent": {"type": "boolean"},
+                             "missing": {"type": "array", "items": {"type": "string"}}},
+              "required": FIELDS + ["urgent", "missing"]}
+ORDER_SCHEMA = {"type": "object", "properties": {"orders": {"type": "array", "items": ORDER_ITEM}},
+                "required": ["orders"]}
+
+# 派車配對：程式先把訊息切成「一位司機一段」、用關鍵字挑出候選單，AI 只負責從候選單裡選
+# （整則訊息加上所有單一起丟給 AI，小模型會亂配、還會把別張單的司機抄過來）
+BLOCK_PROMPT = """你是物流公司的派車助理。下面是調度派給一位司機的【工作內容】，以及幾張【候選訂單】（每行一張，JSON）。
+請判斷【工作內容】指的是哪幾張候選訂單：
+1. 只能從候選訂單的 id 裡選，可以選 0 張、1 張或好幾張。
+2. 工作內容常寫簡稱：客戶名稱、地點只寫前兩三個字，或寫醫院、地區的簡稱。客戶或地點明確對得上才選。
+3. 只有時間一樣、客戶和地點都對不上，不要選。
+4. 不確定就不要選，寧可漏選也不要選錯。"""
+BLOCK_SCHEMA = {"type": "object", "properties": {"order_ids": {"type": "array", "items": {"type": "string"}}},
+                "required": ["order_ids"]}
+CITIES = "台北|臺北|新北|桃園|新竹|苗栗|台中|臺中|彰化|南投|雲林|嘉義|台南|臺南|高雄|屏東|宜蘭|花蓮|台東|臺東|基隆"
+CITY = re.compile(r"^(" + CITIES + r")[市縣]?")
+REGION = re.compile(r"^(" + CITIES + r"|北市|中市|南市)")
+
+BLANKS = {"未提供", "未知", "不明", "無", "沒有", "n/a", "none", "null", "-", "—"}
+ALREADY_PICKED = ("貨已在碼頭", "貨已取")
+
+
+URGENT_WORDS = re.compile("急|今日臨時趟|今天要")
+PERIOD = "上午|下午|中午|早上|晚上|傍晚"
+
+
+def in_text(value, text):
+    flat = text.replace(" ", "").replace("　", "")
+    v = value.replace(" ", "").replace("　", "")
+    return v in flat or v.lstrip("0") in flat
+
+
+def fix_time(value, text):
+    # 時間要真的出現在原文裡；AI 改了寫法（例如把「12:00前」寫成「12:00 AM」）就回原文抄同一個時刻
+    if not value:
+        return value
+    m = re.search(r"\d{1,2}:\d{2}", value)
+    w = re.search(PERIOD, value)
+    if w and not m:  # 「上午」這類：一律回原文抄整句，例如「盡量上午到貨」
+        found = re.search(r"(盡量)?" + w.group(0) + r"(到貨|送達|送到|前)?", text)
+        return found.group(0) if found else ""
+    if in_text(value, text):
+        return value
+    if m:
+        for hhmm in (m.group(0), m.group(0).lstrip("0")):
+            found = re.search(re.escape(hhmm) + r"(之前|以前|前|後)?(\s?[AP]M)?", text)
+            if found:
+                return found.group(0)
+    return ""  # 原文根本沒有這個時間，是 AI 編的
+
+
+def clean_orders(result, text, role):
+    # 小模型就算提示詞寫了還是會犯的錯，在這裡用固定規則修掉
+    for o in result.get("orders", []):
+        if role == "華碩" and not o["delivery_place"]:  # 華碩材積彙總只有出車日，沒有交貨日
+            o["delivery_date"] = o["delivery_time"] = ""
+        for k, v in o.items():
+            if isinstance(v, str) and v.strip().lower() in BLANKS:
+                o[k] = ""
+        for k in ("pickup_time", "delivery_time"):
+            o[k] = fix_time(o[k], text)
+        o["urgent"] = bool(URGENT_WORDS.search(text))  # 急單只看原文有沒有這些字，不讓 AI 猜
+        first = next((l.strip() for l in text.splitlines() if l.strip()), "")
+        if o["customer"] and first.startswith(o["customer"]) and "：" not in first and ":" not in first:
+            o["customer"] = first  # 例如「KWE_悅廷和_北市」被 AI 省略成「KWE_悅廷和」
+        picked = next((w for w in ALREADY_PICKED if w in text), None)
+        if picked:  # 貨已在碼頭：AI 常把配送時間填進取貨，搬回交貨；取貨日 = 配送日，提醒才排得到
+            if not o["delivery_date"]:
+                o["delivery_date"] = o["pickup_date"]
+            if not o["delivery_time"] and o["pickup_time"] not in ALREADY_PICKED:
+                o["delivery_time"] = o["pickup_time"]
+            o["pickup_date"], o["pickup_time"] = o["delivery_date"], picked
+            o["missing"] = [m for m in o["missing"] if "取貨日期" not in m]
+    return result
+
+
+def split_blocks(text):
+    # 「@司機」開頭的那一行到下一個「@司機」行之前，算同一位司機的工作；行中間的 @（例如「盤貨給 @杰宏」）不算新的一段
+    blocks, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"\s*@(\S+)", line)
+        if m:
+            cur = {"driver": m.group(1), "lines": [line.strip()]}
+            blocks.append(cur)
+        elif cur and line.strip():
+            cur["lines"].append(line.strip())
+    return blocks
+
+
+def order_tokens(o):
+    # 一張單可以拿來比對的字：客戶名稱的每一段（和前兩個字）、地點去掉縣市後的前兩三個字；時間另外放
+    strong, times = set(), set()
+    parts = [re.sub(r"(股份)?有限公司$|科技$|公司$", "", p) for p in re.split(r"[_\s()（）\-—/,，、]+", o.get("customer", ""))]
+    parts = [p for p in parts if len(p) >= 2 and CITY.sub("", p) and p not in ("北市", "南市", "中市")]  # 地區字不算客戶線索
+    for part in parts:
+        strong.update({part, part[:2]})
+    for place in (o.get("from", ""), o.get("to", "")):
+        for seg in re.split(r"[,，、\s()（）_]+", place):
+            seg = CITY.sub("", seg)
+            if len(seg) >= 2 and not seg[0].isdigit():
+                strong.update({seg[:2], seg[:3]})
+    t = re.search(r"\d{1,2}:\d{2}", o.get("time", ""))
+    if t:
+        times.update({t.group(0), t.group(0).lstrip("0")})
+    return strong, times
+
+
+def wrong_region(o, block_text):
+    # 客戶是「名稱_地區」（例如 KWE_悅廷和_北市），訊息卻寫「悅廷和彰化」：地區不同，不是這張單
+    parts = o.get("customer", "").split("_")
+    if len(parts) < 2 or not REGION.match(parts[-1]):
+        return False
+    for base in parts[:-1]:
+        for m in re.finditer(re.escape(base), block_text) if len(base) >= 2 else []:
+            r = REGION.match(block_text[m.end():])
+            if r and r.group(0) != parts[-1]:
+                return True
+    return False
+
+
+def candidates(block_text, orders, limit=8):
+    # 客戶或地點有對上才算候選；只有時間一樣不算（10:00 這種時間太多單都有），時間只拿來排順序
+    # 回傳（候選單, 確定的單號）：訊息裡出現某張單「獨有」的三個字以上名稱（例如「依視路」），直接算配到
+    tokens = {o["id"]: order_tokens(o) for o in orders}
+    owners = {}
+    for oid, (strong, _) in tokens.items():
+        for x in strong:
+            owners.setdefault(x, set()).add(oid)
+    scored, sure = [], set()
+    for o in orders:
+        if wrong_region(o, block_text):
+            continue
+        strong, times = tokens[o["id"]]
+        hit = [x for x in strong if x in block_text]
+        if not hit:
+            continue
+        if any(len(x) >= 3 and owners[x] == {o["id"]} for x in hit):
+            sure.add(o["id"])
+        scored.append((len(hit), sum(1 for x in times if x in block_text), o))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return [o for _, _, o in scored[:limit]], sure
+
+
+def _check_orders_shape(result: dict[str, Any]) -> None:
+    """AI 的輸出照 schema 應該每筆都有全部欄位；萬一缺欄位，clean_orders 會 KeyError，先擋下來當作 AI 輸出壞掉。"""
+    orders = result.get("orders")
+    required = ORDER_ITEM["required"]
+    if not isinstance(orders, list) or any(not isinstance(o, dict) or not all(k in o for k in required) for o in orders):
+        raise ai_draft.AiBadOutput("AI 回傳的 orders 格式不對或缺欄位")
+
+
+def read_orders(text: str, role: str, today: date) -> dict[str, Any]:
+    """讀一則 LINE 訊息，回傳 `{"orders": [...]}`（已用 clean_orders 修掉小模型常犯的錯）。"""
+    system = ORDER_PROMPT.replace("{TODAY}", f"{today:%Y/%m/%d}")
+    result = ai_draft.chat_json(system, "【群組】" + role + "\n【訊息】\n" + text, ORDER_SCHEMA)
+    _check_orders_shape(result)
+    return clean_orders(result, text, role)
+
+
+def match_dispatch(text: str, open_orders: list[dict]) -> dict[str, Any]:
+    """把調度的派車訊息對到未完成的單。
+
+    回傳 `{"matches": [{"order_id": str, "drivers": [str]}], "unmatched": [str]}`；
+    unmatched 是沒對到任何單的那一段的第一行。
+    """
+    orders = open_orders
+    blocks = split_blocks(text) or [{"driver": "", "lines": [l.strip() for l in text.splitlines() if l.strip()]}]
+    drivers: dict[str, list[str]] = {}
+    unmatched: list[str] = []
+    for b in blocks:
+        body = "\n".join(b["lines"])
+        cands, sure = candidates(body, orders)
+        ids = [o["id"] for o in cands if o["id"] in sure]
+        rest = [o for o in cands if o["id"] not in sure]
+        if rest:
+            shown = "\n".join(json.dumps({k: o.get(k, "") for k in ("id", "date", "time", "customer", "from", "to", "qty")},
+                                         ensure_ascii=False) for o in rest)
+            picked = ai_draft.chat_json(BLOCK_PROMPT, "【工作內容】\n" + body + "\n\n【候選訂單】\n" + shown, BLOCK_SCHEMA)
+            picked_ids = picked.get("order_ids", [])
+            if not isinstance(picked_ids, list) or not all(isinstance(i, str) for i in picked_ids):
+                raise ai_draft.AiBadOutput("AI 回傳的 order_ids 格式不對")
+            allowed = {o["id"] for o in rest}
+            ids += [i for i in dict.fromkeys(picked_ids) if i in allowed]  # 只收候選單裡的 id
+        if not ids:
+            unmatched.append(b["lines"][0])
+        for i in ids:
+            drivers.setdefault(i, [])
+            if b["driver"] and b["driver"] not in drivers[i]:
+                drivers[i].append(b["driver"])
+    matches = [{"order_id": i, "drivers": d} for i, d in drivers.items()]
+    return {"matches": matches, "unmatched": unmatched}

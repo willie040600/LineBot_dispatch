@@ -36,6 +36,17 @@ _SYSTEM_PROMPT = (
 )
 
 
+CHAT_MAX_TOKENS = 2048  # llama-server 的 --ctx-size 是 4096（提示詞加輸出共用），輸出上限抓一半
+
+
+class AiUnavailable(Exception):
+    """本機 AI 暫時用不了：連不上、逾時、伺服器 5xx（例如模型還在載入）。呼叫端應稍後重試，不算失敗。"""
+
+
+class AiBadOutput(Exception):
+    """AI 有回應但內容不能用：空的、不是合法 JSON、不是 JSON 物件、被截斷，或請求被拒（4xx）。呼叫端應算一次失敗。"""
+
+
 def bonsai_base_url() -> str:
     return (os.environ.get("BONSAI_API_URL") or DEFAULT_BONSAI_URL).rstrip("/")
 
@@ -232,6 +243,51 @@ def _extract_json_obj(raw: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("AI 回傳非 JSON 物件")
     return data
+
+
+def chat_json(system: str, user: str, schema: dict[str, Any] | None = None, timeout: float = 300.0) -> dict[str, Any]:
+    """對本機 Bonsai 問一次，回傳一個 JSON 物件（機器人讀單、派車配對共用）。
+
+    `schema` 有給就用 json_schema 限制輸出格式（Task 2 實測可用的寫法），沒給就只要求是 JSON 物件。
+    連不上、逾時、HTTP 5xx（模型載入中會回 503）丟 AiUnavailable；
+    HTTP 200 但內容是空的、不是 JSON 物件、被截斷，或 HTTP 4xx（請求本身有問題，重送也一樣）丟 AiBadOutput。
+    """
+    if schema is None:
+        response_format: dict[str, Any] = {"type": "json_object"}
+    else:
+        response_format = {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}
+    body = {
+        "model": "bonsai-27b",
+        "temperature": 0,
+        "max_tokens": CHAT_MAX_TOKENS,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "response_format": response_format,
+        # 思考模式一定要關：開著的話 token 全被思考吃光，content 是空字串（見 docs/bonsai.md）。
+        # start_bonsai.bat 已帶 --reasoning off，這裡每次請求再帶一次，換別的方式啟動伺服器也不怕。
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(f"{bonsai_base_url()}/v1/chat/completions", json=body)
+    except httpx.TransportError as exc:  # 連線被拒、逾時、中途斷線等都歸這裡
+        raise AiUnavailable(f"本機 AI 連不上或逾時：{exc.__class__.__name__} {exc}") from exc
+    if resp.status_code >= 500:
+        raise AiUnavailable(f"本機 AI 暫時不能用（HTTP {resp.status_code}）：{resp.text[:200]}")
+    if resp.status_code != 200:
+        raise AiBadOutput(f"本機 AI 拒絕這個請求（HTTP {resp.status_code}）：{resp.text[:200]}")
+    try:
+        choice = resp.json()["choices"][0]
+        content = choice["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise AiBadOutput(f"本機 AI 回應格式不對：{resp.text[:200]}") from exc
+    if choice.get("finish_reason") == "length":
+        raise AiBadOutput(f"本機 AI 輸出到達上限（{CHAT_MAX_TOKENS} tokens）被截斷")
+    if not isinstance(content, str) or not content.strip():
+        raise AiBadOutput("本機 AI 回傳空內容")
+    try:
+        return _extract_json_obj(content)
+    except ValueError as exc:  # json.JSONDecodeError 是 ValueError 的子類別
+        raise AiBadOutput(f"本機 AI 回傳的不是合法 JSON 物件：{content[:200]}") from exc
 
 
 def _normalize_ai_draft(data: dict[str, Any], source_text: str, source_tag: str) -> dict[str, Any]:

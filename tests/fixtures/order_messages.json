@@ -1,0 +1,312 @@
+[
+  {
+    "name": "固定格式",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "",
+    "text": "客戶：測試依路股份有限公司\n提貨：12/05 09:00 桃園市蘆竹區範例路100號\n交貨：12/05 14:00 新竹縣竹北市虛構路8號\n貨量：3板 / 1200 KG\n備註：需磅空車重及載貨重",
+    "expected": [
+      {
+        "customer": "測試依路股份有限公司",
+        "pickup_date": "2026/12/05",
+        "pickup_time": "09:00",
+        "pickup_place": "桃園市蘆竹區範例路100號",
+        "delivery_date": "2026/12/05",
+        "delivery_time": "14:00",
+        "delivery_place": "新竹縣竹北市虛構路8號",
+        "quantity": "3板 / 1200 KG",
+        "notes": "需磅空車重及載貨重",
+        "urgent": false,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "固定格式_前字保留",
+    "role": "大車",
+    "today": "2026/12/03",
+    "note": "時間後面的「前」要保留，沒寫提貨時間就留空",
+    "text": "客戶：範例貿易\n提貨日期：12/07\n提貨地點：新北市新莊區示意路22號\n到貨：12/08 12:00前\n到貨地點：台中市西屯區樣板路3號\n貨量：2板",
+    "expected": [
+      {
+        "customer": "範例貿易",
+        "pickup_date": "2026/12/07",
+        "pickup_time": "",
+        "pickup_place": "新北市新莊區示意路22號",
+        "delivery_date": "2026/12/08",
+        "delivery_time": "12:00前",
+        "delivery_place": "台中市西屯區樣板路3號",
+        "quantity": "2板",
+        "notes": "",
+        "urgent": false,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "KWE表情格式",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "客戶名稱底線後的地區要完整抄；沒寫交貨日期就留空",
+    "text": "KWE_範例貿易_北市\n🚚 提貨：12/10 10:00 新北市五股區虛構路66號\n📍 交貨：桃園市大園區範例路9號\n📦 4 件／9495 KG\n📝 來回趟",
+    "expected": [
+      {
+        "customer": "KWE_範例貿易_北市",
+        "pickup_date": "2026/12/10",
+        "pickup_time": "10:00",
+        "pickup_place": "新北市五股區虛構路66號",
+        "delivery_date": "",
+        "delivery_time": "",
+        "delivery_place": "桃園市大園區範例路9號",
+        "quantity": "4 件／9495 KG",
+        "notes": "來回趟",
+        "urgent": false,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "一則多趟",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "不同日期要拆成兩筆",
+    "text": "測試依路\n12/05 提貨：蘆竹區範例路100號　交貨：竹北市虛構路8號　2板\n12/06 提貨：蘆竹區範例路100號　交貨：竹南鎮樣板街7號　3板",
+    "expected": [
+      {
+        "customer": "測試依路",
+        "pickup_date": "2026/12/05",
+        "pickup_time": "",
+        "pickup_place": "蘆竹區範例路100號",
+        "delivery_date": "",
+        "delivery_time": "",
+        "delivery_place": "竹北市虛構路8號",
+        "quantity": "2板",
+        "notes": "",
+        "urgent": false,
+        "missing": []
+      },
+      {
+        "customer": "測試依路",
+        "pickup_date": "2026/12/06",
+        "pickup_time": "",
+        "pickup_place": "蘆竹區範例路100號",
+        "delivery_date": "",
+        "delivery_time": "",
+        "delivery_place": "竹南鎮樣板街7號",
+        "quantity": "3板",
+        "notes": "",
+        "urgent": false,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "貨已在碼頭",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "取貨日 = 配送日、取貨時間抄「貨已在碼頭」",
+    "text": "客戶：虛構電子\n貨已在碼頭\n配送時間：12/06 10:00\n交貨地點：新竹市東區示意路5號\n貨量：6件",
+    "expected": [
+      {
+        "customer": "虛構電子",
+        "pickup_date": "2026/12/06",
+        "pickup_time": "貨已在碼頭",
+        "pickup_place": "",
+        "delivery_date": "2026/12/06",
+        "delivery_time": "10:00",
+        "delivery_place": "新竹市東區示意路5號",
+        "quantity": "6件",
+        "notes": "",
+        "urgent": false,
+        "missing": [
+          "取貨地點"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "今日臨時趟",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "",
+    "text": "今日臨時趟\n客戶：樣板科技\n提貨：12/03 15:00 桃園市龜山區範例路1號\n交貨：12/03 18:00 新北市林口區虛構路2號\n貨量：1板",
+    "expected": [
+      {
+        "customer": "樣板科技",
+        "pickup_date": "2026/12/03",
+        "pickup_time": "15:00",
+        "pickup_place": "桃園市龜山區範例路1號",
+        "delivery_date": "2026/12/03",
+        "delivery_time": "18:00",
+        "delivery_place": "新北市林口區虛構路2號",
+        "quantity": "1板",
+        "notes": "",
+        "urgent": true,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "急字在備註",
+    "role": "小車",
+    "today": "2026/12/03",
+    "note": "",
+    "text": "客戶：虛構電子\n提貨：12/04 08:30 桃園市中壢區示意路10號\n交貨：12/04 11:00 新竹縣湖口鄉範例路20號\n貨量：2板\n備註：急，請優先安排",
+    "expected": [
+      {
+        "customer": "虛構電子",
+        "pickup_date": "2026/12/04",
+        "pickup_time": "08:30",
+        "pickup_place": "桃園市中壢區示意路10號",
+        "delivery_date": "2026/12/04",
+        "delivery_time": "11:00",
+        "delivery_place": "新竹縣湖口鄉範例路20號",
+        "quantity": "2板",
+        "notes": "急，請優先安排",
+        "urgent": true,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "華碩材積彙總",
+    "role": "華碩",
+    "today": "2026/12/03",
+    "note": "每行經銷商一趟，地點與交貨日留空，缺資料不用列",
+    "text": "12/04 材積／簽單張數\n甲乙通路 5.2才 3張\n丙丁資訊 12.8才 6張\n戊己電腦 3.1才 2張",
+    "expected": [
+      {
+        "customer": "甲乙通路",
+        "pickup_date": "2026/12/04",
+        "pickup_time": "",
+        "pickup_place": "",
+        "delivery_date": "",
+        "delivery_time": "",
+        "delivery_place": "",
+        "quantity": "5.2才 3張",
+        "notes": "",
+        "urgent": false,
+        "missing": []
+      },
+      {
+        "customer": "丙丁資訊",
+        "pickup_date": "2026/12/04",
+        "pickup_time": "",
+        "pickup_place": "",
+        "delivery_date": "",
+        "delivery_time": "",
+        "delivery_place": "",
+        "quantity": "12.8才 6張",
+        "notes": "",
+        "urgent": false,
+        "missing": []
+      },
+      {
+        "customer": "戊己電腦",
+        "pickup_date": "2026/12/04",
+        "pickup_time": "",
+        "pickup_place": "",
+        "delivery_date": "",
+        "delivery_time": "",
+        "delivery_place": "",
+        "quantity": "3.1才 2張",
+        "notes": "",
+        "urgent": false,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "到貨時段用語",
+    "role": "小車",
+    "today": "2026/12/03",
+    "note": "",
+    "text": "客戶：虛構電子\n提貨：12/10 14:00 新北市三重區範例路50號\n到貨：12/11 盡量上午到貨 新竹市香山區示意路9號\n貨量：2板",
+    "expected": [
+      {
+        "customer": "虛構電子",
+        "pickup_date": "2026/12/10",
+        "pickup_time": "14:00",
+        "pickup_place": "新北市三重區範例路50號",
+        "delivery_date": "2026/12/11",
+        "delivery_time": "盡量上午到貨",
+        "delivery_place": "新竹市香山區示意路9號",
+        "quantity": "2板",
+        "notes": "",
+        "urgent": false,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "跨年的日期",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "今天是 2026/12/03，1/5 用明年",
+    "text": "客戶：範例貿易\n提貨：1/5 10:00 桃園市蘆竹區範例路100號\n交貨：1/5 15:00 新竹縣竹北市虛構路8號\n貨量：2板",
+    "expected": [
+      {
+        "customer": "範例貿易",
+        "pickup_date": "2027/01/05",
+        "pickup_time": "10:00",
+        "pickup_place": "桃園市蘆竹區範例路100號",
+        "delivery_date": "2027/01/05",
+        "delivery_time": "15:00",
+        "delivery_place": "新竹縣竹北市虛構路8號",
+        "quantity": "2板",
+        "notes": "",
+        "urgent": false,
+        "missing": []
+      }
+    ]
+  },
+  {
+    "name": "缺取貨與交貨地點",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "",
+    "text": "客戶：測試依路\n提貨日期：12/09\n貨量：5板",
+    "expected": [
+      {
+        "customer": "測試依路",
+        "pickup_date": "2026/12/09",
+        "pickup_time": "",
+        "pickup_place": "",
+        "delivery_date": "",
+        "delivery_time": "",
+        "delivery_place": "",
+        "quantity": "5板",
+        "notes": "",
+        "urgent": false,
+        "missing": [
+          "取貨地點",
+          "交貨地點"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "閒聊確認",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "",
+    "text": "好的，收到，謝謝！",
+    "expected": []
+  },
+  {
+    "name": "閒聊照片說明",
+    "role": "大車",
+    "today": "2026/12/03",
+    "note": "",
+    "text": "這是今天現場的貨物照片，請大家看一下",
+    "expected": []
+  },
+  {
+    "name": "詢問不是叫車",
+    "role": "專車",
+    "today": "2026/12/03",
+    "note": "",
+    "text": "請問 12/05 那台車大概幾點會到？",
+    "expected": []
+  }
+]

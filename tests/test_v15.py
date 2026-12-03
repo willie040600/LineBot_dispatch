@@ -22,6 +22,7 @@ CLEAN = {"customer": "測試貨主甲", "origin": "測試甲倉", "destination":
 def empty_db(tmp_path, monkeypatch):
     monkeypatch.setenv("TAISONG_DB_PATH", str(tmp_path / "v15.db"))
     monkeypatch.setenv("TAISONG_DEMO_MODE", "0")
+    monkeypatch.setenv("TAISONG_BACKGROUND", "0")  # 不啟動 AI 工作佇列執行緒
     monkeypatch.setattr(ai_draft, "bonsai_health", lambda: {"online": False})
     db.init_db()
 

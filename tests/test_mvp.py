@@ -18,6 +18,7 @@ from app import main as app_main
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = tmp_path / "test_taisong.db"
     monkeypatch.setenv("TAISONG_DB_PATH", str(db_file))
+    monkeypatch.setenv("TAISONG_BACKGROUND", "0")  # 不啟動 AI 工作佇列執行緒
     # 指向不可能啟動的本機連接埠，確保測試中驗證 AI 離線優雅降級
     monkeypatch.setenv("BONSAI_API_URL", "http://127.0.0.1:19999")
     with TestClient(app_main.app) as c:

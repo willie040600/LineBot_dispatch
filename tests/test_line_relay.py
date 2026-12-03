@@ -26,6 +26,7 @@ ORDER_TEXT = (
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("TAISONG_DB_PATH", str(tmp_path / "line.db"))
     monkeypatch.setenv("TAISONG_DEMO_MODE", "0")
+    monkeypatch.setenv("TAISONG_BACKGROUND", "0")  # 不啟動 AI 工作佇列執行緒（這個檔案只測中繼站拉取）
     for name in ("LINE_RELAY_URL", "LINE_RELAY_KEY", "LINE_POLL_SECONDS", "LINE_CHANNEL_ACCESS_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(ai_draft, "bonsai_health", lambda *a, **k: {"online": False})

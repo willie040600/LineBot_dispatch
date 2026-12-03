@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import ai_draft, clock, db, drivers, line_ingest, line_relay, line_send, parsers, seed, service, settings
+from . import ai_draft, ai_jobs, clock, db, drivers, line_ingest, line_relay, line_send, parsers, seed, service, settings
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -25,16 +25,30 @@ def demo_mode_enabled() -> bool:
     return value not in ("0", "false", "no", "off")
 
 
+def background_enabled() -> bool:
+    """背景執行緒（AI 工作佇列、之後的排程）預設開啟；測試設 TAISONG_BACKGROUND=0 關掉，避免執行緒搶資料庫。"""
+    value = os.environ.get("TAISONG_BACKGROUND", "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
     if demo_mode_enabled():
         seed.ensure_seeded()
-    # 沒設定 LINE_RELAY_URL／LINE_RELAY_KEY 時不會啟動任何背景工作。
-    line_relay.start_from_env()
+    # 上次關掉時還在處理的 AI 工作會卡在 running；先放回 pending。背景執行緒關掉時也要做。
+    ai_jobs.reset_running()
     try:
+        # 沒設定 LINE_RELAY_URL／LINE_RELAY_KEY 時不會啟動中繼站拉取。
+        line_relay.start_from_env()
+        if background_enabled():
+            ai_jobs.start()
+            # Task 14：排程執行緒（scheduler.start()）接在這裡，放在 AI 工作佇列之後啟動；
+            # 關閉時要在下面 finally 區塊最先停。
         yield
     finally:
+        # 啟動的反過來停；每個 stop 都可以在沒啟動時呼叫。
+        ai_jobs.stop()
         line_relay.stop()
         ai_draft.stop_local_bonsai()
 
@@ -260,6 +274,7 @@ def health():
         "demo_mode": demo_mode_enabled(),
         "bonsai": bonsai,
         "line_relay": line_relay.status(),
+        "ai_queue": ai_jobs.counts(),
         "pending_line_events": pending_line,
         "stats": {
             "line_reply_unread_orders": sum(1 for o in orders if o["line_reply_unread"] > 0),
@@ -389,6 +404,19 @@ async def api_ai_start():
 @app.post("/api/ai/stop")
 async def api_ai_stop():
     return await run_in_threadpool(ai_draft.stop_local_bonsai)
+
+
+@app.get("/api/ai/jobs")
+def api_ai_jobs(
+    status: Literal["", "pending", "running", "done", "error"] = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=500),
+):
+    return {"jobs": ai_jobs.list_jobs(status, limit)}
+
+
+@app.post("/api/ai/jobs/{job_id}/retry")
+def api_ai_job_retry(job_id: int):
+    return ai_jobs.retry(job_id)
 
 
 @app.post("/api/intake/parse-text")

@@ -91,25 +91,116 @@ def test_asus_heading_date_overrides_ai_date():
 
 def test_asus_heading_date_only_when_asus_with_date_first_line():
     today = date(2026, 12, 3)
-    # 非華碩群：不動
-    ai = {"orders": [order(pickup_date="2026/12/03")]}
-    assert bot_ai.clean_orders(ai, ASUS_TEXT, "專車", today=today)["orders"][0]["pickup_date"] == "2026/12/03"
-    # 沒傳 today：這條規則跳過
-    ai = {"orders": [order(pickup_date="2026/12/03")]}
-    assert bot_ai.clean_orders(ai, ASUS_TEXT, "華碩")["orders"][0]["pickup_date"] == "2026/12/03"
-    # 第一行不是月/日：不動
-    ai = {"orders": [order(pickup_date="2026/12/03")]}
+
+    def pickup(ai_date: str, text: str, role: str, **kw) -> str:
+        ai = {"orders": [order(pickup_date=ai_date)]}
+        return bot_ai.clean_orders(ai, text, role, **kw)["orders"][0]["pickup_date"]
+
+    # 標題規則只管華碩：AI 沒填取貨日，華碩補標題上的日期；別的群組不補（缺的資料不猜）
+    assert pickup("", ASUS_TEXT, "華碩", today=today) == "2026/12/04"
+    assert pickup("", ASUS_TEXT, "專車", today=today) == ""
+    # 沒傳 today：日期規則都跳過
+    assert pickup("2026/12/03", ASUS_TEXT, "華碩") == "2026/12/03"
+    # 第一行不是月/日，就不是標題：AI 沒填的維持空；填了不對的日期，由一般的「日期出自原文」規則換成原文的日期
     text = "光華資訊 25才 3張\n12/4 材積"
-    assert bot_ai.clean_orders(ai, text, "華碩", today=today)["orders"][0]["pickup_date"] == "2026/12/03"
+    assert pickup("", text, "華碩", today=today) == ""
+    assert pickup("2026/12/03", text, "華碩", today=today) == "2026/12/04"
     # 月日不是真的日期（13/45）：不動
-    ai = {"orders": [order(pickup_date="2026/12/03")]}
-    assert bot_ai.clean_orders(ai, "13/45 材積", "華碩", today=today)["orders"][0]["pickup_date"] == "2026/12/03"
+    assert pickup("2026/12/03", "13/45 材積", "華碩", today=today) == "2026/12/03"
 
 
 @pytest.mark.parametrize("text", ["12/4", "\n  12/4 材積／簽單張數\n光華資訊 25才 3張", "12／4 材積", "12.4 材積"])
 def test_asus_heading_date_accepts_heading_variants(text):
     ai = {"orders": [order(pickup_date="2026/12/03")]}
     assert bot_ai.clean_orders(ai, text, "華碩", today=date(2026, 12, 3))["orders"][0]["pickup_date"] == "2026/12/04"
+
+
+# ---------- 日期從原文取（每個群組都一樣） ----------
+
+SEA_TEXT = "12/5 客戶：海風貿易 取貨：台北市內湖區瑞光路 200 號 10:00 交貨：基隆港東岸碼頭 13:00 貨量：5 板"
+TODAY = date(2026, 12, 3)
+
+
+def sea_order(**kw) -> dict:
+    return order(customer="海風貿易", pickup_time="10:00", pickup_place="台北市內湖區瑞光路 200 號",
+                 delivery_time="13:00", delivery_place="基隆港東岸碼頭", quantity="5 板", **kw)
+
+
+def clean_one(ai: dict, text: str, role: str = "專車") -> dict:
+    return bot_ai.clean_orders({"orders": [ai]}, text, role, today=TODAY)["orders"][0]
+
+
+def test_dates_come_from_text_when_ai_wrote_today():
+    # 原文寫 12/5，小模型卻把取貨日、交貨日都填成今天
+    o = clean_one(sea_order(pickup_date="2026/12/03", delivery_date="2026/12/03"), SEA_TEXT)
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/05", "2026/12/05")
+
+
+def test_dates_ai_date_justified_by_text_is_unchanged():
+    text = "明天 12/4 客戶：海風貿易 取貨：台北市內湖區瑞光路 200 號 10:00 交貨：基隆港東岸碼頭 13:00"
+    o = clean_one(sea_order(pickup_date="2026/12/04", delivery_date="2026/12/04"), text)
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/04", "2026/12/04")
+    # 只有相對的字沒有寫月日：這條規則不動它（今天、明天、後天、大後天都算有出處）
+    text = "明天 客戶：海風貿易 取貨：台北市內湖區瑞光路 200 號 備註：12/1 的單已結"
+    assert clean_one(sea_order(pickup_date="2026/12/04"), text)["pickup_date"] == "2026/12/04"
+    text = "大後天 客戶：海風貿易 取貨：台北市內湖區瑞光路 200 號 備註：12/1 的單已結"
+    assert clean_one(sea_order(pickup_date="2026/12/06"), text)["pickup_date"] == "2026/12/06"
+    # 「週五」這類：AI 算出來的日子剛好是那個星期幾（兩週內）就有出處
+    text = "週五 客戶：海風貿易 取貨：台北市內湖區瑞光路 200 號 備註：12/1 的單已結"
+    assert clean_one(sea_order(pickup_date="2026/12/04"), text)["pickup_date"] == "2026/12/04"
+
+
+def test_dates_text_without_date_is_left_to_the_prompt_default():
+    # 原文沒寫日期：提示詞的預設規則（今天）照舊，這裡不動；AI 沒填的也不補
+    text = "客戶：海風貿易 取貨：台北市內湖區瑞光路 200 號 10:00 交貨：基隆港東岸碼頭 13:00 貨量：5.2 才"
+    o = clean_one(sea_order(pickup_date="2026/12/03", delivery_date="2026/12/03"), text)
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/03", "2026/12/03")
+    o = clean_one(sea_order(pickup_date="", delivery_date=""), SEA_TEXT)
+    assert (o["pickup_date"], o["delivery_date"]) == ("", "")
+    # 沒傳 today：這條規則跳過
+    ai = {"orders": [sea_order(pickup_date="2026/12/03")]}
+    assert bot_ai.clean_orders(ai, SEA_TEXT, "專車")["orders"][0]["pickup_date"] == "2026/12/03"
+
+
+def test_dates_pickup_and_delivery_use_their_own_dates():
+    text = "12/5 取貨 台北市內湖區瑞光路 200 號 10:00 12/6 交貨 基隆港東岸碼頭 13:00"
+    o = clean_one(sea_order(pickup_date="2026/12/03", delivery_date="2026/12/03"), text)
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/05", "2026/12/06")
+    # 日期寫在關鍵字後面也一樣
+    text = "客戶：海風貿易 取貨：12/5 台北市內湖區瑞光路 200 號 10:00 交貨：12/6 基隆港東岸碼頭 13:00"
+    o = clean_one(sea_order(pickup_date="2026/12/03", delivery_date="2026/12/03"), text)
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/05", "2026/12/06")
+
+
+def test_dates_ambiguous_delivery_is_left_alone():
+    # 兩個日期、又看不出哪個是交貨日：取貨日用第一個，交貨日不猜
+    text = "12/5 12/6 客戶：海風貿易 取貨：台北市內湖區瑞光路 200 號 10:00 交貨：基隆港東岸碼頭 13:00"
+    o = clean_one(sea_order(pickup_date="2026/12/03", delivery_date="2026/12/03"), text)
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/05", "2026/12/03")
+
+
+def test_dates_quantity_decimals_are_not_dates():
+    # 「5.2 才」「3.5 板」是貨量，不是 5/2、3/5
+    text = "客戶：海風貿易 取貨：台北市內湖區瑞光路 200 號 貨量：5.2 才、3.5 板"
+    assert clean_one(sea_order(pickup_date="2026/12/03"), text)["pickup_date"] == "2026/12/03"
+    # 時間（10:00）當然也不是日期
+    assert bot_ai.explicit_dates("取貨 10:00 交貨 13:00 貨量 5.2才", TODAY) == []
+
+
+def test_dates_year_follows_the_rollover_rule():
+    # 12 月看到 1/5 是明年；AI 寫成今年（過去的日期）就改成原文那一天
+    text = "客戶：範例貿易 提貨：1/5 10:00 桃園市蘆竹區範例路 100 號 交貨：1/5 15:00 新竹縣竹北市虛構路 8 號"
+    o = clean_one(order(customer="範例貿易", pickup_date="2026/01/05", delivery_date="2026/01/05"), text)
+    assert (o["pickup_date"], o["delivery_date"]) == ("2027/01/05", "2027/01/05")
+
+
+def test_dates_already_picked_still_swaps():
+    # 貨已在碼頭：AI 把取貨日寫成今天；原文的配送日是 12/06，取貨日 = 配送日
+    text = "客戶：測試依路\n貨已在碼頭\n配送時間 12/06 10:00 新竹縣竹北市虛構路8號"
+    ai = order(customer="測試依路", pickup_date="2026/12/03", pickup_time="10:00", delivery_place="新竹縣竹北市虛構路8號")
+    o = clean_one(ai, text)
+    assert o["pickup_time"] == "貨已在碼頭" and o["pickup_date"] == o["delivery_date"] == "2026/12/06"
+    assert o["delivery_time"] == "10:00"
 
 
 # ---------- 時間欄只收時間 ----------
@@ -138,6 +229,9 @@ def test_time_field_keeps_wording_that_is_in_text():
     # 像日期的值：各種寫法、日子的字，都不是時間
     for value in ("12/4", "12／4", "12.4", "12-4", "今天", "明天", "後天", "大後天", "週五", "星期三"):
         assert bot_ai.fix_time(value, f"提貨 {value} 桃園 10:00") == "", value
+    # 欄位標籤不是時間：小模型常把「提貨」「交貨」這個標題字抄進時間欄（它們在原文裡，所以不能只靠「原文有寫」）
+    for value in ("提貨", "交貨", "取貨時間", "到貨：", "配送時間"):
+        assert bot_ai.fix_time(value, f"{value} 12/05 桃園") == "", value
     # 日期後面接了時間：有時間部分，照舊（原文有寫就保留）
     assert bot_ai.fix_time("明天 9:00", "明天 9:00 提貨") == "明天 9:00"
     assert bot_ai.fix_time("12/4 9:00", "12/4 9:00 提貨") == "12/4 9:00"

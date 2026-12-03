@@ -3,8 +3,9 @@
 從舊機器人 worker.py 原樣搬過來（提示詞、schema、修正規則都沒改），差別只有兩點：
   1. AI 改成呼叫本機 Bonsai 27B（`ai_draft.chat_json`，不再用 Ollama）。
   2. `match_dispatch` 回傳每張單的司機是 list（舊版用「、」連成一個字串）。
-搬過來之後，`clean_orders` 另外加了三條固定規則（原則同舊版：值要出自原文，AI 不能自己編）：
-華碩彙總用標題上的日期、時間欄不收日期、客戶與地點換回原文的寫法（原文找不到像的就標「請核對」）。
+搬過來之後，`clean_orders` 另外加了幾條固定規則（原則同舊版：值要出自原文，AI 不能自己編）：
+華碩彙總用標題上的日期、取貨日與交貨日出自原文寫的月/日（所有群組）、時間欄不收日期、
+客戶與地點換回原文的寫法（原文找不到像的就標「請核對」）。
 本模組不碰資料庫、不送 LINE；AI 連不上丟 `ai_draft.AiUnavailable`、輸出不能用丟 `ai_draft.AiBadOutput`，
 由呼叫端（AI 佇列）決定重試或記失敗。
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from . import ai_draft, unassigned
@@ -74,12 +75,23 @@ PERIOD = "上午|下午|中午|早上|晚上|傍晚"
 # 時間欄不收日期：像「12/4」「12.4」「明天」「週五」這種日期、日子的字，後面又沒有時間部分（HH:MM、時段字、「9點」），就不是時間
 DATE_LIKE = re.compile(r"\d{1,2}\s*[/／.\-]\s*\d{1,2}|今天|今日|明天|明日|後天|(?:週|周|星期|禮拜)[一二三四五六日天]")
 TIME_PART = re.compile(r"\d{1,2}\s*[:：點]")
+# 整個值只是欄位標籤（「提貨」「交貨時間」）：小模型把標題字抄進時間欄，它在原文裡，所以也要另外擋
+LABEL_ONLY = re.compile(r"(?:提貨|取貨|交貨|到貨|送貨|送達|配送)(?:日期|時間|時段)?\s*[:：]?")
 # 華碩材積彙總的標題：第一個非空白行開頭是「月/日」，例如「12/4 材積」
 ASUS_HEADING = re.compile(r"^\s*(\d{1,2})[/／.](\d{1,2})")
 # 客戶、地點要從原文取：AI 寫的值不在原文裡時，換成原文裡最像的一段（相似度至少 0.75），找不到就保留並請人核對
 FROM_TEXT_FIELDS = (("customer", "客戶名稱"), ("pickup_place", "取貨地點"), ("delivery_place", "交貨地點"))
 MATCH_MIN_RATIO = 0.75
 MATCH_LEN_SLACK = 2  # 候選子字串的長度：AI 那一段的長度 ±2
+# 日期從原文取（每個群組都一樣）：原文寫明的「月/日」；前後不能黏著數字或另一個斜線（年份、小數、分數）。
+# 用小數點寫的（12.5）後面接貨量單位或「前、後、點、時」的是貨量或時間（5.2 才、10.30 前），不是日期
+EXPLICIT_DATE = re.compile(r"(?<![\d./／])(\d{1,2})([/／.])(\d{1,2})(?![\d/／])")
+QUANTITY_UNIT = re.compile(r"\s*(?:才|板|件|張|箱|噸|公斤|公噸|kg|立方|cbm|%|％|桶|袋|前|後|點|時)", re.I)
+PICKUP_WORDS = "提貨|取貨"
+DELIVERY_WORDS = "交貨|到貨|送貨|送達|配送時間|配送"
+WEEKDAY_WORD = re.compile(r"(?:週|周|星期|禮拜)([一二三四五六日天])")
+WEEKDAY_WINDOW_DAYS = 14  # 「週五」這類的日子，算在今天起兩週內
+AI_DATE = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")
 
 
 def in_text(value, text):
@@ -129,6 +141,70 @@ def asus_heading_date(text, today):
     return f"{day:%Y/%m/%d}" if day else ""
 
 
+def explicit_dates(text, today):
+    """原文裡寫明的「月/日」，依出現順序回傳 [(日期, 起, 迄)]；年份規則同未派查詢（`unassigned.resolve_month_day`）。
+
+    時間（10:00）、貨量（5.2 才）、不是真的日期（13/45）都不算。
+    """
+    found = []
+    for m in EXPLICIT_DATE.finditer(text):
+        if m.group(2) == "." and QUANTITY_UNIT.match(text, m.end()):
+            continue
+        day = unassigned.resolve_month_day(int(m.group(1)), int(m.group(3)), today)
+        if day:
+            found.append((day, m.start(), m.end()))
+    return found
+
+
+def justified_by_words(day, text, today):
+    """AI 的日期有沒有「相對的字」撐腰：今天、明天、後天、大後天（從今天算），或剛好是原文寫的「週X」（今天起兩週內）。"""
+    for pattern, offset in (("今天|今日", 0), ("明天|明日", 1), ("(?<!大)後天", 2), ("大後天", 3)):
+        if re.search(pattern, text) and day == today + timedelta(days=offset):
+            return True
+    return any(day.weekday() == "一二三四五六日".index("日" if w == "天" else w)
+               and 0 <= (day - today).days <= WEEKDAY_WINDOW_DAYS for w in WEEKDAY_WORD.findall(text))
+
+
+def date_near_keyword(words, dates, text):
+    """緊接在關鍵字後面（「交貨：12/6」）、或緊接在關鍵字前面（「12/6 交貨」）的日期；沒有回 None。後面的優先。"""
+    for day, start, _ in dates:
+        if re.search(rf"(?:{words})[^\d\n]{{0,8}}$", text[max(0, start - 16):start]):
+            return day
+    for day, _, end in dates:
+        if re.match(rf"\s*日?\s*(?:{words})", text[end:end + 8]):
+            return day
+    return None
+
+
+def fix_dates_from_text(o, text, today):
+    """日期要出自原文：原文有寫月/日、AI 填的取貨日或交貨日卻不是其中任何一個、又沒有相對的字撐腰
+    （小模型常把日期填成今天），就換成原文的日期。AI 沒填的欄位不補；原文完全沒有月/日就不動（走提示詞的預設規則）。
+
+    取貨日：關鍵字（提貨、取貨）旁邊的日期，沒有就用原文第一個日期。
+    交貨日：關鍵字（交貨、到貨、送貨、送達、配送）旁邊的日期，沒有的話原文只有一個日期才用它，否則不猜。
+    """
+    dates = explicit_dates(text, today)
+    if not dates:
+        return
+    written = {day for day, _, _ in dates}
+    for key, words in (("pickup_date", PICKUP_WORDS), ("delivery_date", DELIVERY_WORDS)):
+        value = o[key]
+        if not isinstance(value, str) or not value.strip():
+            continue
+        m = AI_DATE.match(value.strip())
+        try:
+            ai_day = date(*map(int, m.groups())) if m else None
+        except ValueError:
+            ai_day = None
+        if ai_day and (ai_day in written or justified_by_words(ai_day, text, today)):
+            continue
+        day = date_near_keyword(words, dates, text)
+        if day is None and (key == "pickup_date" or len(written) == 1):
+            day = dates[0][0]
+        if day:
+            o[key] = f"{day:%Y/%m/%d}"
+
+
 def fix_time(value, text):
     # 時間要真的出現在原文裡；AI 改了寫法（例如把「12:00前」寫成「12:00 AM」）就回原文抄同一個時刻
     if not value:
@@ -137,7 +213,7 @@ def fix_time(value, text):
     w = re.search(PERIOD, value)
     # 時間欄不收日期：「12/4」「明天」就算原文有這幾個字也不是時間。只擋像日期的值；
     # 「下班前」「盡快」這類不是時刻、但原文有寫的話帶有意思，照舊往下走（原文有就保留）
-    if not (m or w or TIME_PART.search(value)) and DATE_LIKE.search(value):
+    if not (m or w or TIME_PART.search(value)) and (DATE_LIKE.search(value) or LABEL_ONLY.fullmatch(value.strip())):
         return ""
     if w and not m:  # 「上午」這類：一律回原文抄整句，例如「盡量上午到貨」
         found = re.search(r"(盡量)?" + w.group(0) + r"(到貨|送達|送到|前)?", text)
@@ -166,6 +242,8 @@ def clean_orders(result, text, role, today=None):
         for k, v in o.items():
             if isinstance(v, str) and v.strip().lower() in BLANKS:
                 o[k] = ""
+        if today:  # 日期也要出自原文：AI 常把取貨日、交貨日填成今天，原文明明寫了別天
+            fix_dates_from_text(o, text, today)
         for k in ("pickup_time", "delivery_time"):
             o[k] = fix_time(o[k], text)
         # 客戶、地點要從原文取：AI 改寫的（例如「龜山」少了「山」）換回原文的寫法；原文找不到像的就留著，請人核對。

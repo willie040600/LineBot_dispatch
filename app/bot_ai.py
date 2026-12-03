@@ -83,6 +83,7 @@ ASUS_HEADING = re.compile(r"^\s*(\d{1,2})[/／.](\d{1,2})")
 FROM_TEXT_FIELDS = (("customer", "客戶名稱"), ("pickup_place", "取貨地點"), ("delivery_place", "交貨地點"))
 MATCH_MIN_RATIO = 0.75
 MATCH_LEN_SLACK = 2  # 候選子字串的長度：AI 那一段的長度 ±2
+CHECK_SUFFIX = "請核對"  # missing 裡「取貨地點請核對」這類提醒的結尾；有這種提醒的單不自動放行（bot_apply.needs_check）
 # 日期從原文取（每個群組都一樣）：原文寫明的「月/日」；前後不能黏著數字或另一個斜線（年份、小數、分數）。
 # 用小數點寫的（12.5）後面接貨量單位或「前、後、點、時」的是貨量或時間（5.2 才、10.30 前），不是日期
 EXPLICIT_DATE = re.compile(r"(?<![\d./／])(\d{1,2})([/／.])(\d{1,2})(?![\d/／])")
@@ -253,8 +254,8 @@ def clean_orders(result, text, role, today=None):
                 found = closest_in_text(o[k], text)
                 if found:
                     o[k] = found
-                elif f"{label}請核對" not in o["missing"]:
-                    o["missing"].append(f"{label}請核對")
+                elif f"{label}{CHECK_SUFFIX}" not in o["missing"]:
+                    o["missing"].append(f"{label}{CHECK_SUFFIX}")
         o["urgent"] = bool(URGENT_WORDS.search(text))  # 急單只看原文有沒有這些字，不讓 AI 猜
         first = next((l.strip() for l in text.splitlines() if l.strip()), "")
         if o["customer"] and first.startswith(o["customer"]) and "：" not in first and ":" not in first:

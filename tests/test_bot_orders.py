@@ -319,6 +319,27 @@ def test_place_not_in_text_shows_check_flag_on_order(bot_db, monkeypatch):
     assert order["missing_fields"] == "取貨地點請核對"
 
 
+@pytest.mark.parametrize(("field", "value", "flag"), [
+    ("pickup_place", "高雄市鳳山區某某路 9 號", "取貨地點請核對"),
+    ("delivery_place", "屏東縣潮州鎮虛構街 7 號", "交貨地點請核對"),
+    ("customer", "完全不同的公司名", "客戶名稱請核對"),
+])
+def test_check_flag_blocks_auto_release(bot_db, monkeypatch, field, value, flag):
+    # 核對模式 = 自動放行：沒有紅燈的單直接進待派車；但原文對不上的客戶、地點（「…請核對」）要停在待核對，由人看過
+    set_setting("核對模式", "自動放行")
+    fake_ai(monkeypatch, [ai_result(ai_order(**{field: value})), ai_result(ai_order(missing=["交貨日期"]))])
+    ingest(text_event("e-flagged", ORDER_MSG), text_event("e-plain", ORDER_MSG))
+    run_jobs()
+
+    flagged, plain = orders()
+    assert flagged["missing_fields"] == flag
+    assert flagged["status"] == "pending_verify" and flagged["verified"] == 0 and flagged["verified_by"] == ""
+    assert audit_actors(flagged["id"]) == ["LINE 機器人"]
+    # 一般的缺資料（沒有「請核對」）照舊：沒有紅燈就自動放行
+    assert plain["missing_fields"] == "交貨日期"
+    assert plain["status"] == "ready_dispatch" and plain["verified"] == 1 and plain["verified_by"] == "自動放行"
+
+
 def test_next_workday_skips_weekend():
     from datetime import date
 

@@ -110,6 +110,14 @@ def verify_options(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def needs_check(missing: list[str] | None) -> bool:
+    """AI 讀出的 `missing` 裡有「…請核對」（客戶或地點在原文找不到出處，`bot_ai.clean_orders` 加的提醒）。
+
+    這種單不能自動放行：跟紅燈一樣停在待核對，由人看過才進待派車。一般的缺資料（缺交貨日期等）不算。
+    """
+    return any(bot_ai.CHECK_SUFFIX in str(item) for item in missing or [])
+
+
 def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
     """AI 讀單 → 一則訊息有幾趟就建幾張單（共用同一個 source_message_id），全部在同一個交易裡。"""
     result = bot_ai.read_orders(job["text"], job["group_role"], clock.today())
@@ -130,6 +138,8 @@ def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
                 "ai_original_json": json.dumps(fields, ensure_ascii=False),
                 **verify,
             }
+            if needs_check(x.get("missing")):
+                data["auto_verify_if_clean"] = False  # 有「請核對」的單不自動放行，停在待核對
             order_id = service.create_order_in(conn, data, BOT_ACTOR)
             row = db.one(conn, "SELECT order_no FROM orders WHERE id = ?", (order_id,))
             order_no = row["order_no"] if row else f"#{order_id}"

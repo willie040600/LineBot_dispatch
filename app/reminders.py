@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from datetime import date, timedelta
 from typing import Any
 
 from . import clock, db, service, unassigned
 from .line_send import Outgoing
+
+logger = logging.getLogger(__name__)
 
 UPCOMING_FIRST_DAY = 1  # 未來 3 天 = 明天到第 3 天（週五會包含週末和週一）
 UPCOMING_LAST_DAY = 3
@@ -71,7 +74,8 @@ def check_asus(today: date) -> list[Outgoing]:
 
     舊機器人拿試算表的狀態「待轉發」判斷還沒轉；看板沒有這個狀態，最接近的是：還沒結案、車隊還沒指定大／小車、
     而且還沒有任何車次填了司機（跟「未派」的第一組同一個意思）。「今天的單」看建單時間是不是今天（同舊機器人）。
-    舊機器人這一則一定會發（趟數本身就是內容），所以下個工作日 0 趟、也沒有漏轉的單時，照樣發「共 0 趟」。
+    沒內容就不發（spec 5.11）：下個工作日沒有華碩的單、而且也沒有漏轉的單 → `[]`。（舊機器人這一則一定會發，
+    spec 改成沒內容不發，省推播則數。）
     """
     if today.weekday() >= 5:
         return []
@@ -93,6 +97,8 @@ def check_asus(today: date) -> list[Outgoing]:
             "ORDER BY id",
             (*service.CLOSED_STATUSES, today.isoformat()),
         )
+    if not counts["asus"] and not waiting:
+        return []
     text = f"下個工作日目前共 {counts['total']} 趟（華碩 {counts['asus']} 趟）"
     if waiting:
         text += "\n華碩今天的單還沒轉到大、小車群：\n" + "\n".join(
@@ -149,17 +155,18 @@ def cleanup(today: date) -> None:
     events_before = (today - timedelta(days=EVENT_KEEP_DAYS)).isoformat()
     jobs_before = (today - timedelta(days=AI_JOB_KEEP_DAYS)).isoformat()
     with db.transaction() as conn:
-        _delete_old_events(conn, events_before)
-        conn.execute("DELETE FROM line_outbox WHERE created_at < ?", (events_before,))
-        conn.execute(
+        events = _delete_old_events(conn, events_before)
+        outbox = conn.execute("DELETE FROM line_outbox WHERE created_at < ?", (events_before,)).rowcount
+        jobs = conn.execute(
             "DELETE FROM ai_jobs WHERE status = 'done' AND COALESCE(finished_at, created_at) < ?", (jobs_before,)
-        )
+        ).rowcount
+    logger.info("清理：訊息紀錄 %s 筆、LINE 發話紀錄 %s 筆、完成的 AI 工作 %s 筆", events, outbox, jobs)
 
 
-def _delete_old_events(conn: sqlite3.Connection, before: str) -> None:
-    conn.execute(
+def _delete_old_events(conn: sqlite3.Connection, before: str) -> int:
+    return conn.execute(
         "DELETE FROM line_events WHERE received_at < ? AND (message_id = '' OR ("
         "NOT EXISTS (SELECT 1 FROM orders o WHERE o.source_message_id = line_events.message_id) "
         "AND NOT EXISTS (SELECT 1 FROM order_line_messages m WHERE m.message_id = line_events.message_id)))",
         (before,),
-    )
+    ).rowcount

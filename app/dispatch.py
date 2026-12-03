@@ -323,6 +323,9 @@ def auto_close_past(today: date) -> int:
 
     日期已過但沒有司機的車次不動：那正是漏派，要留在未派清單。沒有日期、日期寫壞的車次不算「已過」；
     母單已結案或取消的車次也不碰（取消的單，車次狀態還停在 dispatched，車次沒有取消狀態）。
+    spec 只免了「先核對」，看板結案的其他規矩（`service.complete_order`）照樣算：換車交接還沒完成
+    （`handoff_pending_cancel_ack`）的車次、母單還有異動沒標記通知（`notify_pending`）的，都不結，
+    留在看板上等人處理（不寫稽核紀錄，下次排程還會再看一次）；否則已結案的單之後再也清不掉交接標記。
     母單還有別的車次沒完成（例如回程是未來的日期）時，只結這幾趟，母單照車次狀態同步。
     一個交易做完：中途失敗全部復原。操作者記「自動結案（日期已過）」；跟機器人一樣不比對版本號，母單版本 +1。
     """
@@ -335,6 +338,7 @@ def auto_close_past(today: date) -> int:
             "SELECT t.*, o.verified AS order_verified FROM trips t JOIN orders o ON o.id = t.order_id "
             f"WHERE t.trip_date GLOB '{unassigned._ISO_DATE_GLOB}' AND t.trip_date < ? AND TRIM(t.driver) != '' "
             f"AND t.status IN ({live}) AND o.status NOT IN ({closed}) "
+            "AND t.handoff_status != 'handoff_pending_cancel_ack' AND o.notify_pending = 0 "
             "ORDER BY t.order_id, t.seq, t.id",
             (today.isoformat(), *service.LIVE_TRIP_STATUSES, *service.CLOSED_STATUSES),
         )

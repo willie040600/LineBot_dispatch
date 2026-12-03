@@ -53,11 +53,17 @@ def _validate(key: str, value: Any) -> str:
     choices = _CHOICES.get(key)
     if choices is not None and value not in choices:
         raise db.AppError(f"設定「{key}」只能填：{'、'.join(choices)}。", code="INVALID_SETTING")
-    if key.startswith("時間_"):
-        match = _TIME_RE.match(value)
-        if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
-            raise db.AppError(f"設定「{key}」要填 24 小時制的 HH:MM，例如 07:30。", code="INVALID_SETTING")
+    if key.startswith("時間_") and parse_hhmm(value) is None:
+        raise db.AppError(f"設定「{key}」要填 24 小時制的 HH:MM，例如 07:30。", code="INVALID_SETTING")
     return value
+
+
+def parse_hhmm(value: str) -> tuple[int, int] | None:
+    """24 小時制的 HH:MM → (時, 分)；格式不對（或 25:00、07:60）回 None。設定頁的驗證和排程讀設定共用。"""
+    match = _TIME_RE.match(value)
+    if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+        return None
+    return int(match.group(1)), int(match.group(2))
 
 
 def get(key: str, conn: sqlite3.Connection | None = None) -> str:

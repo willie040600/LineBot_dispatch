@@ -7,7 +7,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app import ai_draft, ai_jobs, clock, db, line_send, main
+from app import ai_draft, ai_jobs, clock, db, line_send, main, scheduler
 from app.line_send import Outgoing
 
 
@@ -477,6 +477,7 @@ def test_reset_running_on_start(isolated_db):
 
 def test_lifespan_starts_and_stops_the_runner_when_background_is_on(isolated_db, monkeypatch):
     monkeypatch.setenv("TAISONG_BACKGROUND", "1")
+    monkeypatch.setattr(scheduler, "tick", lambda now: [])  # lifespan 也會啟動排程；別讓它依真實時間跑起真的工作
     ai_jobs.HANDLERS["order"] = _finishing_handler()
     job_id = _enqueue()
 

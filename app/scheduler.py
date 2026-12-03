@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from datetime import date, datetime, time, timedelta
 from typing import Callable
@@ -32,7 +31,6 @@ SCHEDULER_ACTOR = "排程"
 SUNDAY = 6
 
 Job = Callable[[date], "list[Outgoing] | None"]
-_TIME_RE = re.compile(r"^(\d{2}):(\d{2})$")
 
 
 def _capture_snapshot(today: date) -> None:
@@ -85,16 +83,13 @@ def tick(now: datetime) -> list[str]:
 def _clock_time(when: str) -> time:
     """`時間_…` 設定項目讀設定值，其他是固定的 HH:MM。設定值壞掉（只可能是直接改資料庫）就退回預設，不讓工作不見。"""
     value = settings.get(when) if when.startswith("時間_") else when
-    if not _valid_time(value):
+    parsed = settings.parse_hhmm(value)
+    if parsed is None:
         value = settings.DEFAULTS[when][0]
         logger.warning("設定「%s」不是 HH:MM，改用預設 %s", when, value)
-    hour, minute = value.split(":")
-    return time(int(hour), int(minute))
-
-
-def _valid_time(value: str) -> bool:
-    match = _TIME_RE.match(value)
-    return bool(match) and int(match.group(1)) <= 23 and int(match.group(2)) <= 59
+        parsed = settings.parse_hhmm(value)
+    assert parsed is not None  # settings.DEFAULTS 裡的時間都是合法的 HH:MM
+    return time(*parsed)
 
 
 def _claim(name: str, today: date) -> bool:

@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from app import ai_jobs, clock, db, dispatch, line_send, main, reminders, scheduler, service
+from app import ai_jobs, clock, db, dispatch, line_send, main, reminders, scheduler, service, settings
 from conftest import set_setting
 
 WED = date(2026, 12, 2)
@@ -111,6 +111,13 @@ def test_tick_runs_once_in_window(isolated_db):
     assert scheduler.tick(at(THU, 7, 35)) == []  # 今天跑過了，不重跑
 
 
+def test_job_runs_again_the_next_day(isolated_db):
+    assert scheduler.tick(at(WED, 7, 31)) == ["remind_today"]
+    assert scheduler.tick(at(THU, 7, 31)) == ["remind_today"]  # 昨天跑過，不影響今天
+
+    assert runs()["remind_today"] == iso(THU)
+
+
 def test_missed_job_not_backfilled(isolated_db):
     make_order(ship_date=iso(WED))  # 有一張昨天沒派的單：如果跑了就會發出提醒
 
@@ -147,6 +154,14 @@ def test_bad_time_setting_falls_back_to_the_default(isolated_db):
     set_setting("時間_今日未派", "早上")  # 直接寫進資料庫的壞值（設定頁擋得住，這裡是保險）
 
     assert scheduler.tick(at(THU, 7, 31)) == ["remind_today"]  # 退回預設 07:30
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("07:30", (7, 30)), ("00:00", (0, 0)), ("23:59", (23, 59)),
+    ("24:00", None), ("07:60", None), ("7:30", None), ("早上", None), ("", None), ("07:30 ", None),
+])
+def test_parse_hhmm_is_shared_by_the_settings_page_and_the_scheduler(value, expected):
+    assert settings.parse_hhmm(value) == expected
 
 
 def test_each_job_runs_at_its_own_time(isolated_db):
@@ -536,11 +551,36 @@ def test_check_asus_on_friday_counts_monday(isolated_db):
     assert msg.text.splitlines()[0] == "下個工作日目前共 1 趟（華碩 1 趟）"
 
 
-def test_check_asus_with_nothing_still_reports_the_count(isolated_db):
-    """舊機器人平日一定報一則下個工作日的趟數（`程式碼.js` checkAsus 沒有「沒有就不發」那一行）。"""
+def test_check_asus_with_nothing_to_report_is_empty(isolated_db):
+    assert reminders.check_asus(THU) == []  # 沒有華碩的單、也沒有漏轉的單：沒內容就不發（spec 5.11）
+
+
+def test_check_asus_ignores_orders_that_are_not_asus_when_deciding_whether_to_send(isolated_db):
+    make_order(customer="一般客戶", ship_date=iso(FRI))  # 下個工作日有單，但都不是華碩的
+
+    assert reminders.check_asus(THU) == []
+
+
+def test_check_asus_sends_when_only_the_unforwarded_list_has_content(isolated_db):
+    with clock.at("2026-12-03T10:00:00"):  # 今天建的華碩單還沒轉，出車日卻不是下個工作日
+        waiting = make_order(customer="華碩經銷甲", ship_date=iso(MON), source_group_role="華碩")
+
     [msg] = reminders.check_asus(THU)
 
-    assert msg.text == "下個工作日目前共 0 趟（華碩 0 趟）"
+    assert msg.text == (
+        "下個工作日目前共 0 趟（華碩 0 趟）\n"
+        "華碩今天的單還沒轉到大、小車群：\n"
+        f"・{waiting['order_no']} 華碩經銷甲"
+    )
+
+
+def test_check_asus_sends_when_only_the_next_workday_has_asus_orders(isolated_db):
+    with clock.at("2026-12-03T10:00:00"):
+        make_order(customer="華碩已轉", ship_date=iso(FRI), source_group_role="華碩", fleet_type="大車")
+
+    [msg] = reminders.check_asus(THU)
+
+    assert msg.text == "下個工作日目前共 1 趟（華碩 1 趟）"
 
 
 # ================================================================ 每日總表
@@ -735,6 +775,68 @@ def test_auto_close_order_with_an_unfinished_older_trip_stays_open(isolated_db):
     assert [t["status"] for t in trips_of(order["id"])] == ["completed", "pending"]
 
 
+def start_handoff(trip_id: int, standby: str = "測試阿華") -> None:
+    """用看板自己的流程發起兩階段換車（原司機還沒確認取消）。"""
+    service.initiate_handoff(trip_id, standby)
+
+
+def test_auto_close_skips_a_trip_whose_handoff_is_not_finished(isolated_db):
+    order = make_order(ship_date=iso(WED))
+    dispatch_to(order["id"])
+    [trip] = trips_of(order["id"])
+    start_handoff(trip["id"])
+    before_trip, before_order = trips_of(order["id"])[0], get_order(order["id"])
+    assert before_trip["handoff_status"] == "handoff_pending_cancel_ack"
+
+    assert dispatch.auto_close_past(THU) == 0
+
+    assert trips_of(order["id"])[0] == before_trip  # 交接中的車次原封不動，等人處理
+    assert get_order(order["id"]) == before_order
+    assert audits(order["id"], "auto_close") == [] and audits(order["id"], "order_completed") == []
+    # 人還是能把交接做完（如果被自動結案了，母單已結案，這一步會被擋）
+    after = service.confirm_cancel_ack(trip["id"])
+    assert [t["handoff_status"] for t in after["trips"]] == ["released"]
+    assert after["status"] not in service.CLOSED_STATUSES
+
+
+def test_auto_close_skips_the_handoff_trip_but_closes_the_other_leg(isolated_db):
+    order = make_order(ship_date=iso(WED))
+    dispatch_to(order["id"], "測試阿明")
+    add_trip(order["id"], trip_date=iso(WED), driver="測試阿華")
+    first, second = trips_of(order["id"])
+    start_handoff(first["id"], "測試阿財")
+
+    assert dispatch.auto_close_past(THU) == 1
+
+    first_after, second_after = trips_of(order["id"])
+    assert (first_after["status"], first_after["handoff_status"]) == ("dispatched", "handoff_pending_cancel_ack")
+    assert second_after["status"] == "completed"
+    assert get_order(order["id"])["status"] not in service.CLOSED_STATUSES
+    [log] = audits(order["id"], "auto_close")
+    assert log["trip_id"] == second["id"]
+    # 交接做完不會把已完成的那一趟翻回去
+    service.confirm_cancel_ack(first["id"])
+    assert trips_of(order["id"])[1]["status"] == "completed"
+
+
+def test_auto_close_skips_orders_with_changes_not_yet_notified(isolated_db):
+    order = make_order(ship_date=iso(WED))
+    dispatch_to(order["id"])
+    with db.transaction() as conn:
+        db.update(conn, "orders", order["id"], {"notify_pending": 1})
+    before = get_order(order["id"])
+
+    assert dispatch.auto_close_past(THU) == 0
+
+    assert [t["status"] for t in trips_of(order["id"])] == ["dispatched"]
+    assert get_order(order["id"]) == before
+    assert audits(order["id"], "auto_close") == []
+    with db.transaction() as conn:  # 人標了「已通知」之後，下一輪就會結案
+        db.update(conn, "orders", order["id"], {"notify_pending": 0})
+    assert dispatch.auto_close_past(THU) == 1
+    assert get_order(order["id"])["status"] == "completed"
+
+
 def test_auto_close_is_one_transaction(isolated_db, monkeypatch):
     orders = [make_order(ship_date=iso(WED)) for _ in range(2)]
     for order in orders:
@@ -806,6 +908,18 @@ def test_cleanup_keeps_line_events_and_outbox_for_90_days(isolated_db):
 
     assert event_ids() == {"e-new", "e-89", "e-90"}
     assert {row["text"] for row in outbox()} == {"e-new", "e-89", "e-90"}
+
+
+def test_cleanup_logs_how_many_rows_it_removed(isolated_db, caplog):
+    add_event("e-old", 200)
+    add_event("e-old-2", 200)
+    add_outbox(200, "舊推播")
+    add_job("j-done-old", "done", 30)
+
+    with caplog.at_level(logging.INFO, logger="app.reminders"):
+        reminders.cleanup(THU)
+
+    assert "訊息紀錄 2 筆、LINE 發話紀錄 1 筆、完成的 AI 工作 1 筆" in caplog.text
 
 
 def test_cleanup_keeps_events_that_back_change_and_cancel_lookups(isolated_db):

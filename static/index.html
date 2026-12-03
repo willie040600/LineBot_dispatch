@@ -17,6 +17,7 @@
     </div>
 
     <div class="topbar-actions">
+      <button class="btn btn-outline" id="btnActor" type="button" title="點一下切換操作員（操作紀錄會記在這個名字底下）">👤 <span id="actorName">內勤調度員</span> ▾</button>
       <div id="aiStatusPill" class="pill pill-muted" title="本機 AI 連線狀態">
         <span id="aiStatusText">AI 檢查中…</span><span id="aiQueueInfo" class="hidden">，排隊 <span id="aiQueueCount">0</span>，<button type="button" class="pill-link" id="btnOpenAiErrors" title="查看失敗的 AI 工作並重試">錯誤 <span id="aiErrorCount">0</span></button></span>
       </div>
@@ -26,6 +27,7 @@
       <button class="btn btn-secondary" id="btnOpenRoster">📋 產生大車／小車總表</button>
       <button class="btn btn-secondary" id="btnOpenSnapshots">16:30 快照 / 異動</button>
       <button class="btn btn-secondary" id="btnOpenPushLogs">LINE 推播紀錄</button>
+      <button class="btn btn-secondary" id="btnOpenAdmin" type="button" title="系統設定、司機名單、AI 正確率">⚙ 設定與管理</button>
       <a class="btn btn-outline" href="/api/export/csv" download>匯出 CSV</a>
       <a class="btn btn-outline" href="/api/export/xlsx" download>匯出 Excel</a>
       <button class="btn btn-ghost hidden" data-demo-only id="btnResetDemo" title="還原 5 筆虛構示範情境">重設示範</button>
@@ -87,10 +89,6 @@
       </div>
       <div class="toolbar-right">
         <span id="syncStatus" class="muted" role="status">正在同步…</span>
-        <span class="actor-box">
-          目前操作員：
-          <input type="text" id="actorInput" class="input actor-input" value="內勤調度員" />
-        </span>
         <button class="btn btn-amber" id="btnCapture1630">拍攝 16:30 收單快照</button>
       </div>
     </section>
@@ -447,6 +445,7 @@
         <div class="tabs">
           <button class="tab-btn active" data-tab="lineTabPending" type="button">待處理訊息</button>
           <button class="tab-btn" data-tab="lineTabGroups" type="button">群組角色設定</button>
+          <button class="tab-btn" data-tab="lineTabOutbox" type="button">發話紀錄</button>
           <button class="tab-btn hidden" data-demo-only data-tab="lineTabDemo" type="button">示範模擬</button>
         </div>
 
@@ -463,6 +462,12 @@
           <div id="lineGroupsList"></div>
         </div>
 
+        <div class="tab-panel hidden" id="lineTabOutbox">
+          <p class="muted">機器人要對 LINE 說的每一句話都會記在這裡（最近 50 則，新的在前）。設定的「LINE發話」是關閉時，回覆和推播只留紀錄、不會真的送出，狀態會顯示「只記錄」。</p>
+          <div class="outbox-toolbar"><button class="btn btn-sm btn-secondary" id="btnRefreshOutbox" type="button">重新整理</button></div>
+          <div id="lineOutboxList"></div>
+        </div>
+
         <div class="tab-panel hidden" id="lineTabDemo">
           <p class="muted">不需連網，模擬 LINE 群組訊息進來的三種情況：</p>
           <div class="line-demo-actions">
@@ -471,6 +476,77 @@
             <button class="btn btn-amber" type="button" data-line-action="simulate" data-line-sim="reply_change">3. 模擬客戶回覆 #1201-001 改期</button>
           </div>
           <p id="lineDemoResult" class="banner hidden" role="status"></p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 我是誰：第一次打開看板時跳出；之後點頂部的名字可以切換 -->
+  <div class="modal-backdrop hidden" id="actorModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="actorTitle">
+      <div class="modal-header">
+        <h3 id="actorTitle">👤 我是誰？</h3>
+        <button class="icon-btn" data-close="actorModal" type="button" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">選好之後，你在看板上做的每個動作（核對、派車、改單…）都會記在這個名字底下，操作紀錄才看得出是誰做的。這台電腦會記住你的選擇。</p>
+        <form id="actorForm">
+          <div id="actorOptions" class="actor-options" role="radiogroup" aria-label="選擇操作員"></div>
+          <input type="text" id="actorOtherInput" class="input hidden" maxlength="20" placeholder="輸入你的名字" aria-label="自己輸入名字" />
+          <div class="modal-footer">
+            <button type="button" class="btn btn-ghost" data-close="actorModal">稍後再選</button>
+            <button type="submit" class="btn btn-primary">確定</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 設定與管理：系統設定、司機名單、AI 正確率 -->
+  <div class="modal-backdrop hidden" id="adminModal">
+    <div class="modal modal-xl" role="dialog" aria-modal="true" aria-labelledby="adminTitle">
+      <div class="modal-header">
+        <h3 id="adminTitle">⚙ 設定與管理</h3>
+        <button class="icon-btn" data-close="adminModal" type="button" aria-label="關閉設定與管理">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="adminTabSettings" type="button">設定</button>
+          <button class="tab-btn" data-tab="adminTabDrivers" type="button">司機管理</button>
+          <button class="tab-btn" data-tab="adminTabAccuracy" type="button">AI 正確率</button>
+        </div>
+
+        <div class="tab-panel" id="adminTabSettings">
+          <p class="muted">這裡的設定存檔後馬上生效，機器人和排程都會照新的值做事。</p>
+          <div id="settingsBody"><p class="muted">讀取中…</p></div>
+          <div class="modal-footer"><button class="btn btn-primary" id="btnSaveSettings" type="button">儲存設定</button></div>
+        </div>
+
+        <div class="tab-panel hidden" id="adminTabDrivers">
+          <p class="muted">司機第一次在大車、小車群組出現時會自動建檔；這裡可以補別名、LINE 使用者ID、車隊，或新增司機。別名用逗號分開（, ， 、 都可以）。取消勾選「啟用」的司機不會出現在司機面板。</p>
+          <form id="driverAddForm" class="section-card driver-add">
+            <h4>＋ 新增司機</h4>
+            <div class="form-grid">
+              <div class="field"><label for="newDrvName">姓名 *</label><input type="text" id="newDrvName" class="input" required placeholder="例如：測試阿明" /></div>
+              <div class="field"><label for="newDrvAliases">別名（逗號分開）</label><input type="text" id="newDrvAliases" class="input" placeholder="例如：阿明、小明" /></div>
+              <div class="field"><label for="newDrvUser">LINE 使用者ID</label><input type="text" id="newDrvUser" class="input" placeholder="U 開頭的一串字，可以先空著" /></div>
+              <div class="field"><label for="newDrvFleet">車隊</label><select id="newDrvFleet" class="input"></select></div>
+              <div class="field"><label for="newDrvArea">常跑區域</label><input type="text" id="newDrvArea" class="input" placeholder="例如：桃園、中壢" /></div>
+              <div class="field field-check"><label class="checkbox-inline"><input type="checkbox" id="newDrvActive" checked /><span>啟用</span></label></div>
+              <div class="field-full" style="text-align:right;"><button type="submit" class="btn btn-primary">新增司機</button></div>
+            </div>
+          </form>
+          <div id="driversAdminBody"><p class="muted">讀取中…</p></div>
+        </div>
+
+        <div class="tab-panel hidden" id="adminTabAccuracy">
+          <div class="accuracy-controls" role="group" aria-label="統計天數">
+            <button class="btn btn-primary" type="button" data-accuracy-days="7" aria-pressed="true">最近 7 天</button>
+            <button class="btn btn-outline" type="button" data-accuracy-days="14" aria-pressed="false">最近 14 天</button>
+            <button class="btn btn-outline" type="button" data-accuracy-days="30" aria-pressed="false">最近 30 天</button>
+          </div>
+          <div id="accuracyBody"><p class="muted">讀取中…</p></div>
+          <p class="banner accuracy-note">自動放行模式下，沒有紅燈的單不經人工核對，這裡只算到有人核對過的單，數字會偏樂觀。</p>
         </div>
       </div>
     </div>

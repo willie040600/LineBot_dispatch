@@ -23,6 +23,14 @@
     unassignedSequence: 0,
     driversSequence: 0,
     aiErrorsSequence: 0,
+    actor: null, // 「我是誰」選的名字；null＝還沒選，API 暫時用預設的「內勤調度員」
+    settings: [], // 設定頁載入時的值（存檔時只送有改的）
+    settingsSequence: 0,
+    driversAdmin: new Map(), // 司機管理頁載入時的資料，id -> 司機
+    driversAdminSequence: 0,
+    accuracyDays: 7,
+    accuracySequence: 0,
+    outboxSequence: 0,
   };
 
   const EDIT_INPUTS = "#editOrderForm input";
@@ -35,6 +43,11 @@
   const aiJobTypeLabels = { order: "讀單", dispatch: "派車配對", change: "異動" };
   const UNASSIGNED_CHIPS = { today: "unassignedToday", tomorrow: "unassignedTomorrow", upcoming: "unassignedUpcoming" };
   const lineTypeLabels = { text: "文字", image: "圖片", file: "檔案", sticker: "貼圖", other: "其他" };
+  // 「我是誰」可以選的名字（要增減直接改這一行）；沒有你的名字就選「其他」自己輸入。
+  const ACTOR_CHOICES = ["內勤調度員", "行政", "調度主管"];
+  const ACTOR_OTHER = "其他（自己輸入）";
+  const ACTOR_KEY = "taisong_actor"; // localStorage 的 key
+  const DEFAULT_ACTOR = "內勤調度員"; // 還沒選、或瀏覽器存不了的時候用
 
   const $ = (id) => document.getElementById(id);
   const esc = (v) =>
@@ -45,7 +58,7 @@
       .replaceAll('"', "&quot;")
       .replaceAll("'", "&#39;");
 
-  const actor = () => ($("actorInput")?.value || "內勤調度員").trim();
+  const actor = () => state.actor || DEFAULT_ACTOR;
 
   function toast(msg, isError = false) {
     const el = $("toast");
@@ -132,7 +145,10 @@
           if (drawerDirty()) $("drawerSyncNotice").classList.remove("hidden");
           else await openOrder(state.currentOrder.id, { background: true });
         }
-        if (!$("lineInboxModal").classList.contains("hidden")) await loadLineInbox().catch(() => {});
+        if (!$("lineInboxModal").classList.contains("hidden")) {
+          await loadLineInbox().catch(() => {});
+          if (outboxShown()) await loadLineOutbox().catch(() => {});
+        }
         await refreshOpenPanels();
         state.syncToken = res.token;
       }
@@ -398,8 +414,13 @@
   function captureInputs(selector) {
     const values = {};
     document.querySelectorAll(selector).forEach((el) => {
+      if (!el.id) return;
+      if (el.type === "checkbox") {
+        if (el.checked !== el.defaultChecked) values[el.id] = el.checked;
+        return;
+      }
       const original = el.tagName === "SELECT" ? Array.from(el.options).find((o) => o.defaultSelected)?.value ?? el.options[0]?.value : el.defaultValue;
-      if (el.id && el.value !== original) values[el.id] = el.value;
+      if (el.value !== original) values[el.id] = el.value;
     });
     return values;
   }
@@ -1156,6 +1177,7 @@
     if (isOpen("unassignedDrawer")) jobs.push(loadUnassigned());
     if (isOpen("driversModal")) jobs.push(loadDrivers());
     if (isOpen("aiErrorsModal")) jobs.push(loadAiErrors());
+    if (isOpen("adminModal")) jobs.push(loadAdminTab(visibleAdminTab()));
     return Promise.allSettled(jobs);
   }
 
@@ -1296,6 +1318,244 @@
     }
   }
 
+  // ---------------------------------------------------------------- 我是誰（操作員）
+  // 瀏覽器可能擋掉 localStorage（隱私模式、被停用），讀寫都包 try/catch：讀不到當作沒選過，存不了只在這次開著的期間有效。
+  function readStoredActor() {
+    try { return (localStorage.getItem(ACTOR_KEY) || "").trim() || null; }
+    catch { return null; }
+  }
+
+  function storeActor(name) {
+    try { localStorage.setItem(ACTOR_KEY, name); return true; }
+    catch { return false; }
+  }
+
+  const renderActorName = () => { $("actorName").textContent = actor(); };
+
+  // 選「其他（自己輸入）」才顯示文字框。
+  function syncActorOther() {
+    const other = document.querySelector('input[name="actorChoice"]:checked')?.value === ACTOR_OTHER;
+    $("actorOtherInput").classList.toggle("hidden", !other);
+    if (other) $("actorOtherInput").focus();
+  }
+
+  function openActorPicker() {
+    const current = actor();
+    const known = ACTOR_CHOICES.includes(current);
+    $("actorOptions").innerHTML = [...ACTOR_CHOICES, ACTOR_OTHER]
+      .map((name) => {
+        const checked = name === ACTOR_OTHER ? !known : name === current;
+        return `<label class="actor-option"><input type="radio" name="actorChoice" value="${esc(name)}" ${checked ? "checked" : ""} /><span>${esc(name)}</span></label>`;
+      })
+      .join("");
+    $("actorOtherInput").value = known ? "" : current;
+    $("actorModal").classList.remove("hidden");
+    syncActorOther();
+  }
+
+  function saveActorChoice() {
+    const picked = document.querySelector('input[name="actorChoice"]:checked')?.value;
+    const name = (picked === ACTOR_OTHER ? $("actorOtherInput").value : picked || "").trim();
+    if (!name) return toast("請輸入你的名字", true);
+    state.actor = name;
+    const stored = storeActor(name);
+    renderActorName();
+    $("actorModal").classList.add("hidden");
+    return toast(stored ? `目前操作員：${name}` : `目前操作員：${name}（這個瀏覽器存不下選擇，下次打開要再選一次）`);
+  }
+
+  // ---------------------------------------------------------------- 設定與管理：設定、司機管理、AI 正確率
+  // 四個用下拉選單的設定與可選的值（跟後端 settings._CHOICES 一致）；其他設定用文字框。
+  const SETTING_CHOICES = {
+    核對模式: ["人工核對", "自動放行"],
+    LINE發話: ["開啟", "關閉"],
+    華碩建單來源: ["Excel", "文字"],
+    華碩日期順延: ["是", "否"],
+  };
+  const LINE_SPEAK_KEY = "LINE發話";
+  const LINE_SPEAK_CONFIRM = "打開後機器人會真的在 LINE 群組回話和推播，確定？";
+  const DRIVER_FLEETS = ["大車", "小車"]; // 車隊下拉選單；後端不檢查內容，系統裡實際用的就是這兩個（再加「未指定」＝空白）
+
+  const ADMIN_LOADERS = {
+    adminTabSettings: () => loadSettings(),
+    adminTabDrivers: () => loadDriversAdmin(),
+    adminTabAccuracy: () => loadAccuracy(),
+  };
+  const visibleAdminTab = () => document.querySelector("#adminModal .tab-panel:not(.hidden)")?.id;
+  const loadAdminTab = (tabId) => (ADMIN_LOADERS[tabId] ? ADMIN_LOADERS[tabId]() : Promise.resolve());
+  // 有輸入框改了還沒存的時候，背景同步不重畫，免得打到一半被清掉。
+  const hasUnsavedInputs = (selector) => Object.keys(captureInputs(selector)).length > 0;
+
+  // ---- 設定
+  function settingInput(item, idx) {
+    const choices = SETTING_CHOICES[item.key];
+    const attrs = `id="setting-${idx}" class="input" data-setting-key="${esc(item.key)}"`;
+    if (!choices) return `<input ${attrs} value="${esc(item.value)}" />`;
+    // 資料庫裡的值不在選項內（手動改過）時也列出來，免得存檔時被默默換成第一個選項。
+    const options = choices.includes(item.value) ? choices : [item.value, ...choices];
+    return `<select ${attrs} data-prev="${esc(item.value)}">${options
+      .map((v) => `<option value="${esc(v)}" ${v === item.value ? "selected" : ""}>${esc(v)}</option>`)
+      .join("")}</select>`;
+  }
+
+  function renderSettings(items) {
+    state.settings = items;
+    $("settingsBody").innerHTML = items
+      .map((item, idx) => `<div class="setting-row">
+        <div>
+          <label class="setting-name" for="setting-${idx}">${esc(item.key)}</label>
+          <p class="muted setting-desc">${esc(item.description)}</p>
+        </div>
+        <div>${settingInput(item, idx)}</div>
+      </div>`)
+      .join("");
+  }
+
+  async function loadSettings() {
+    const sequence = ++state.settingsSequence;
+    const res = await api("/api/settings");
+    if (sequence !== state.settingsSequence) return;
+    if (hasUnsavedInputs("#settingsBody input, #settingsBody select")) return;
+    renderSettings(res.settings || []);
+  }
+
+  async function saveSettings() {
+    const before = new Map(state.settings.map((item) => [item.key, item.value]));
+    const values = {};
+    document.querySelectorAll("#settingsBody [data-setting-key]").forEach((el) => {
+      if (el.value.trim() !== before.get(el.dataset.settingKey)) values[el.dataset.settingKey] = el.value.trim();
+    });
+    if (!Object.keys(values).length) return toast("沒有要儲存的變更");
+    const res = await sendJson("/api/settings", { values }, "PUT");
+    // 存成功了：改用伺服器回的值重畫（會是存檔後整理過的樣子），也讓還在路上的舊讀取作廢。
+    ++state.settingsSequence;
+    renderSettings(res.settings || []);
+    return toast("設定已儲存");
+  }
+
+  // 「LINE發話」切到開啟之前要再確認一次；取消就退回原來的值，什麼都不會存。
+  function confirmLineSpeak(select) {
+    if (select.value === "開啟" && !window.confirm(LINE_SPEAK_CONFIRM)) select.value = select.dataset.prev;
+    select.dataset.prev = select.value;
+  }
+
+  // ---- 司機管理
+  const driverFleetOptions = (current) =>
+    ["", ...DRIVER_FLEETS, ...(current && !DRIVER_FLEETS.includes(current) ? [current] : [])]
+      .map((fleet) => `<option value="${esc(fleet)}" ${fleet === current ? "selected" : ""}>${esc(fleet || "未指定")}</option>`)
+      .join("");
+
+  function renderDriverRow(d) {
+    const id = esc(d.id);
+    return `<tr data-driver-id="${id}" class="${d.active ? "" : "driver-inactive"}">
+      <td data-label="姓名"><input class="input" id="drvName-${id}" aria-label="姓名" value="${esc(d.name)}" /></td>
+      <td data-label="別名"><input class="input" id="drvAliases-${id}" aria-label="別名" placeholder="逗號分開" value="${esc(d.aliases)}" /></td>
+      <td data-label="LINE 使用者ID"><input class="input" id="drvUser-${id}" aria-label="LINE 使用者ID" value="${esc(d.line_user_id)}" /></td>
+      <td data-label="車隊"><select class="input" id="drvFleet-${id}" aria-label="車隊">${driverFleetOptions(d.fleet)}</select></td>
+      <td data-label="常跑區域"><input class="input" id="drvArea-${id}" aria-label="常跑區域" value="${esc(d.area)}" /></td>
+      <td data-label="啟用"><input type="checkbox" id="drvActive-${id}" aria-label="啟用" ${d.active ? "checked" : ""} /></td>
+      <td class="driver-save"><button class="btn btn-sm btn-primary" type="button" data-driver-save="${id}">儲存</button></td>
+    </tr>`;
+  }
+
+  function renderDriversAdmin(list) {
+    state.driversAdmin = new Map(list.map((d) => [d.id, d]));
+    $("driversAdminBody").innerHTML = list.length
+      ? `<table class="driver-table">
+          <thead><tr><th>姓名</th><th>別名</th><th>LINE 使用者ID</th><th>車隊</th><th>常跑區域</th><th>啟用</th><th></th></tr></thead>
+          <tbody>${list.map(renderDriverRow).join("")}</tbody>
+        </table>`
+      : `<p class="muted">名單還是空的。可以在上面新增，或等司機在群組第一次出現時自動建檔。</p>`;
+  }
+
+  async function loadDriversAdmin() {
+    const sequence = ++state.driversAdminSequence;
+    const res = await api("/api/drivers");
+    if (sequence !== state.driversAdminSequence) return;
+    if (hasUnsavedInputs("#driversAdminBody input, #driversAdminBody select")) return;
+    renderDriversAdmin(res.drivers || []);
+  }
+
+  // 只送有改的欄位：別人剛改過的其他欄位不會被這次存檔蓋掉。
+  async function saveDriver(button) {
+    const id = Number(button.dataset.driverSave);
+    const before = state.driversAdmin.get(id) || {};
+    const now = {
+      name: $(`drvName-${id}`).value.trim(),
+      aliases: $(`drvAliases-${id}`).value.trim(),
+      line_user_id: $(`drvUser-${id}`).value.trim(),
+      fleet: $(`drvFleet-${id}`).value,
+      area: $(`drvArea-${id}`).value.trim(),
+      active: $(`drvActive-${id}`).checked,
+    };
+    const changes = Object.fromEntries(Object.entries(now).filter(([field, value]) =>
+      field === "active" ? value !== Boolean(before.active) : value !== (before[field] ?? "")));
+    if (!Object.keys(changes).length) return toast("這位司機沒有要儲存的變更");
+    const saved = await sendJson(`/api/drivers/${id}`, changes, "PATCH");
+    state.driversAdmin.set(id, saved);
+    const row = button.closest("tr");
+    if (row) row.outerHTML = renderDriverRow(saved); // 這一列重畫，「有沒有改過」就以存好的值為準
+    return toast(`已儲存司機「${saved.name}」`);
+  }
+
+  async function createDriver() {
+    const created = await sendJson("/api/drivers", {
+      name: $("newDrvName").value,
+      aliases: $("newDrvAliases").value,
+      line_user_id: $("newDrvUser").value,
+      fleet: $("newDrvFleet").value,
+      area: $("newDrvArea").value,
+      active: $("newDrvActive").checked,
+    });
+    $("driverAddForm").reset();
+    toast(`已新增司機「${created.name}」`);
+    const tbody = document.querySelector("#driversAdminBody tbody");
+    if (tbody && hasUnsavedInputs("#driversAdminBody input, #driversAdminBody select")) {
+      // 表格上還有沒存的修改：只加一列，不整張重畫。
+      state.driversAdmin.set(created.id, created);
+      tbody.insertAdjacentHTML("beforeend", renderDriverRow(created));
+    } else {
+      await loadDriversAdmin();
+    }
+  }
+
+  // ---- AI 正確率
+  const pctText = (pct) => (pct === null || pct === undefined ? "—" : `${pct}%`); // 沒有分母時是 null
+
+  function renderAccuracy(res) {
+    const orders = res.orders || {};
+    const dispatch = res.dispatch || {};
+    const fields = orders.by_field || [];
+    const top = Math.max(1, ...fields.map((f) => f.count));
+    $("accuracyBody").innerHTML = `
+      <div class="section-card">
+        <h4>AI 建單</h4>
+        <p class="accuracy-headline">AI 建單 <strong>${esc(orders.reviewed ?? 0)}</strong> 張，沒改就確認 <strong>${esc(orders.unchanged ?? 0)}</strong> 張（<strong>${esc(pctText(orders.unchanged_pct))}</strong>）</p>
+        <p class="muted">只算這段期間內勤核對過的 AI 單；「沒改就確認」是核對時沒有動任何欄位。</p>
+      </div>
+      <div class="section-card">
+        <h4>欄位被改次數排行</h4>
+        ${fields.length
+          ? `<ol class="accuracy-rank">${fields.map((f) => `<li>
+              <span class="accuracy-label">${esc(f.label)}</span>
+              <span class="accuracy-bar" aria-hidden="true"><span style="width:${Math.round((f.count * 100) / top)}%"></span></span>
+              <span class="accuracy-count">${esc(f.count)} 次</span>
+            </li>`).join("")}</ol>`
+          : `<p class="muted">${orders.reviewed ? "這段期間沒有欄位被改過。" : "這段期間還沒有核對過的 AI 單。"}</p>`}
+      </div>
+      <div class="section-card">
+        <h4>派車配對被改正的比例</h4>
+        <p class="accuracy-headline">機器人在 LINE 派車配對 <strong>${esc(dispatch.matched ?? 0)}</strong> 趟，被看板改正 <strong>${esc(dispatch.corrected ?? 0)}</strong> 趟（<strong>${esc(pctText(dispatch.corrected_pct))}</strong>）</p>
+      </div>`;
+  }
+
+  async function loadAccuracy() {
+    const sequence = ++state.accuracySequence;
+    const res = await api(`/api/stats/ai-accuracy?days=${state.accuracyDays}`);
+    if (sequence !== state.accuracySequence) return;
+    renderAccuracy(res);
+  }
+
   // ---------------------------------------------------------------- LINE 收件匣
   function relayStatusText(relay) {
     if (!relay.configured) return "⚪ 尚未連接 LINE 中繼站（可先用示範模擬體驗流程）";
@@ -1385,6 +1645,37 @@
       ? history.map((e) => renderLineEvent(e, false)).join("")
       : `<p class="muted">尚無紀錄。</p>`;
     renderLineGroups(pending.groups || []);
+  }
+
+  // ---- 發話紀錄（機器人對 LINE 說的每一句話，包含因為「LINE發話」關閉而沒送出的）
+  const OUTBOX_STATUS = {
+    muted: ["只記錄", ""],
+    sent: ["已送出", "badge-green"],
+    failed: ["送出失敗", "badge-red"],
+    stale_skipped: ["過期未送", "badge-yellow"],
+    not_configured: ["沒設定，沒送", "badge-yellow"],
+  };
+  const OUTBOX_KINDS = { reply: "回覆", push: "推播", notify: "通知提醒對象" };
+  const outboxShown = () => !$("lineTabOutbox").classList.contains("hidden");
+
+  function renderOutboxRow(row) {
+    const [label, cls] = OUTBOX_STATUS[row.status] || [row.status, ""];
+    return `<div class="line-event">
+      <div class="line-event-head">
+        <span><span class="badge ${cls}">${esc(label)}</span> <strong>${esc(OUTBOX_KINDS[row.kind] || row.kind)}</strong>${row.target ? `<span class="muted outbox-target"> → ${esc(row.target)}</span>` : ""}</span>
+        <span class="muted">${esc(shortStamp(row.created_at))}</span>
+      </div>
+      <div class="line-event-text">${esc(row.text)}</div>
+      ${row.detail ? `<div class="muted line-event-note">${esc(row.detail)}</div>` : ""}
+    </div>`;
+  }
+
+  async function loadLineOutbox() {
+    const sequence = ++state.outboxSequence;
+    const res = await api("/api/line/outbox");
+    if (sequence !== state.outboxSequence) return;
+    const rows = res.outbox || [];
+    $("lineOutboxList").innerHTML = rows.length ? rows.map(renderOutboxRow).join("") : `<p class="muted">還沒有發話紀錄。</p>`;
   }
 
   function resetIntakeForm() {
@@ -1519,9 +1810,13 @@
 
     $("btnOpenLineInbox").addEventListener("click", async () => {
       $("lineInboxModal").classList.remove("hidden");
-      try { await loadLineInbox(); }
-      catch (e) { toast(e.message, true); }
+      try {
+        await loadLineInbox();
+        if (outboxShown()) await loadLineOutbox();
+      } catch (e) { toast(e.message, true); }
     });
+    document.querySelector('[data-tab="lineTabOutbox"]').addEventListener("click", () => loadLineOutbox().catch((e) => toast(e.message, true)));
+    onBusy($("btnRefreshOutbox"), "click", loadLineOutbox);
     $("lineInboxModal").addEventListener("click", (ev) => {
       const button = ev.target.closest("[data-line-action]");
       if (button) withBusy(button, () => handleLineAction(button));
@@ -1728,6 +2023,43 @@
       const retry = ev.target.closest("[data-ai-retry]");
       if (retry) withBusy(retry, () => retryAiJob(retry.dataset.aiRetry));
     });
+
+    // 我是誰：第一次打開（還沒選過）自動跳出；之後點頂部的名字切換。
+    state.actor = readStoredActor();
+    renderActorName();
+    $("btnActor").addEventListener("click", openActorPicker);
+    $("actorOptions").addEventListener("change", syncActorOther);
+    $("actorForm").addEventListener("submit", (ev) => { ev.preventDefault(); saveActorChoice(); });
+    if (!state.actor) openActorPicker();
+
+    // 設定與管理
+    $("newDrvFleet").innerHTML = driverFleetOptions("");
+    $("btnOpenAdmin").addEventListener("click", () => {
+      $("adminModal").classList.remove("hidden");
+      loadAdminTab(visibleAdminTab()).catch((e) => toast(e.message, true));
+    });
+    document.querySelectorAll("#adminModal .tab-btn[data-tab]").forEach((btn) =>
+      btn.addEventListener("click", () => loadAdminTab(btn.dataset.tab).catch((e) => toast(e.message, true))));
+    onBusy($("btnSaveSettings"), "click", saveSettings);
+    $("settingsBody").addEventListener("change", (ev) => {
+      if (ev.target.dataset.settingKey === LINE_SPEAK_KEY && ev.target.tagName === "SELECT") confirmLineSpeak(ev.target);
+    });
+    onBusy($("driverAddForm"), "submit", createDriver);
+    $("driversAdminBody").addEventListener("click", (ev) => {
+      const save = ev.target.closest("[data-driver-save]");
+      if (save) withBusy(save, () => saveDriver(save));
+    });
+    document.querySelectorAll("[data-accuracy-days]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.accuracyDays = Number(btn.dataset.accuracyDays);
+        document.querySelectorAll("[data-accuracy-days]").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("btn-primary", active);
+          b.classList.toggle("btn-outline", !active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+        loadAccuracy().catch((e) => toast(e.message, true));
+      }));
 
     document.querySelectorAll("[data-secondary-tab]").forEach((btn) =>
       btn.addEventListener("click", () => {

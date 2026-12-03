@@ -1,6 +1,7 @@
 """看板畫面用的 API 輸出：卡片標籤、已取消的單、同步指紋（全為虛構資料）。"""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -221,3 +222,23 @@ def test_completing_a_trip_in_a_pending_handoff_is_still_refused(client):
     res = patch_trip(client, trip["id"], status="completed")
     assert res.status_code == 409 and res.json()["code"] == "CANCEL_ACK_REQUIRED"
     assert trip_of(order["id"])["status"] == "dispatched"
+
+
+# ---------------------------------------------------------------- 設定、司機管理、正確率頁與「我是誰」（前端寫法的底線）
+def test_frontend_admin_screens_source_contracts(client):
+    """沒有瀏覽器測試環境：只防止「照brief逐字要求的文字」與安全相關的寫法被改掉，實際操作要靠瀏覽器驗證。"""
+    js = client.get("/static/app.js").text
+    html = client.get("/").text
+
+    # 操作員：存在 localStorage['taisong_actor']，所有 API 的 actor 都走 actor()，不再讀舊的文字框
+    assert "const ACTOR_KEY = \"taisong_actor\"" in js
+    assert "actorInput" not in js and "actorInput" not in html
+    assert set(re.findall(r"\bactor: ([^\s,}]+)", js)) == {"actor()", "null"}  # 送出去的都是 actor()；null 是 state 的初始值
+    assert "try { return (localStorage.getItem(ACTOR_KEY)" in js and "try { localStorage.setItem(ACTOR_KEY" in js
+
+    # LINE發話切到開啟前的確認文字（逐字）、取消時退回原值
+    assert "打開後機器人會真的在 LINE 群組回話和推播，確定？" in js
+    assert "select.value = select.dataset.prev" in js
+
+    # 正確率頁的提醒文字（逐字）
+    assert "自動放行模式下，沒有紅燈的單不經人工核對，這裡只算到有人核對過的單，數字會偏樂觀。" in html

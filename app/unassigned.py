@@ -1,8 +1,11 @@
 """未派查詢（F11）：哪些單還沒派司機、怎麼問、怎麼回。
 
-「未派」的定義：狀態不是 cancelled／completed／archived，而且沒有任何一趟車次填了司機
-（看板建了車次但還沒填司機，也算沒派）。同一份清單給三個地方用：看板 `GET /api/unassigned`、
-司機回報結束後的回覆（`dispatch.unassigned_reply`）、私訊查詢與定時提醒（`bot_direct`）。
+「未派」以趟計算：母單狀態不是 cancelled／completed／archived，而且
+* 母單還沒有任何車次 → 算一趟（日期用母單的出車日）；
+* 或某一趟車次沒填司機、狀態是 pending → 那一趟算一趟（日期用車次日期，沒填才用母單的出車日）。
+所以拆車（26T 已出車、17T 待派）或跨日回程的單，有一趟派了司機，其他沒司機的趟照樣列出來。
+同一份清單給這些地方用：看板 `GET /api/unassigned` 與頂部的趟數、司機回報結束後的回覆（`dispatch.unassigned_reply`）、
+私訊查詢（`bot_direct`）、定時提醒與每日總表（`reminders`）。一張單有好幾趟時，文字在單後面標「第 N 趟」（`trip_label`）。
 
 問句與報告文字照舊機器人 `unassignedReport_`（`程式碼.js:517-548`），只有兩處不同：
 * 看板的訂單沒有「已轉發，車型不明」這一種，所以那一組拿掉，`fleet_type` 沒指定的單歸在第一組；
@@ -42,28 +45,48 @@ _ISO_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
 
 
 # ---------------------------------------------------------------- 查詢
-def list_unassigned(conn: sqlite3.Connection, date_from: date | None, date_to: date) -> dict[str, list[dict[str, Any]]]:
-    """還沒派司機的單，分成四組（key 依序是 GROUP_TITLES，沒有的組是空串列），組內依日期、取貨時間排序。
+# 車次「還沒派」：沒填司機、狀態是 pending（t 是 trips 的別名）
+_OPEN_TRIP = "TRIM(t.driver) = '' AND t.status = 'pending'"
 
-    有日期的單：`date_from <= 出車日 <= date_to`；`date_from` 是 None 代表不設下限（含之前漏派的），
-    而且只有這時候才會列出「日期不明」那一組（出車日是空的或寫壞的單）。
+
+def has_unassigned_trip_sql(order: str = "o") -> str:
+    """SQL 條件：這張單（`order` 是 orders 的別名或表名）還有沒派的趟：沒有任何車次，或有一趟沒司機、狀態 pending。
+    給只看單、不看日期的地方用（16:45 華碩還沒轉的單）。"""
+    return (f"(NOT EXISTS (SELECT 1 FROM trips t WHERE t.order_id = {order}.id) "
+            f"OR EXISTS (SELECT 1 FROM trips t WHERE t.order_id = {order}.id AND {_OPEN_TRIP}))")
+
+
+def list_unassigned(conn: sqlite3.Connection, date_from: date | None, date_to: date) -> dict[str, list[dict[str, Any]]]:
+    """還沒派司機的趟次（定義見模組說明），分成四組（key 依序是 GROUP_TITLES，沒有的組是空串列），
+    組內依日期、取貨時間、單、第幾趟排序。分組看母單的車隊。
+
+    每一列是一趟：`ship_date` 是這一趟的日期（車次日期，沒填用母單出車日）；`trip_seq` 是第幾趟
+    （母單還沒有車次是 None）、`trip_count` 是母單共有幾趟車次。
+    有日期的趟：`date_from <= 日期 <= date_to`；`date_from` 是 None 代表不設下限（含之前漏派的），
+    而且只有這時候才會列出「日期不明」那一組（日期是空的或寫壞的）。
     """
     from . import service  # 避免循環匯入（service → line_ingest → bot_direct → unassigned）
 
     closed = ", ".join("?" for _ in service.CLOSED_STATUSES)
-    has_date = f"o.ship_date GLOB '{_ISO_DATE_GLOB}'"
-    dated = f"({has_date} AND o.ship_date <= ?" + (" AND o.ship_date >= ?)" if date_from else ")")
-    args: list[Any] = [*service.CLOSED_STATUSES, date_to.isoformat()]
+    has_date = f"u.ship_date GLOB '{_ISO_DATE_GLOB}'"
+    dated = f"({has_date} AND u.ship_date <= ?" + (" AND u.ship_date >= ?)" if date_from else ")")
+    args: list[Any] = [*service.CLOSED_STATUSES, *service.CLOSED_STATUSES, date_to.isoformat()]
     if date_from:
         args.append(date_from.isoformat())
-    window = dated if date_from else f"({dated} OR o.ship_date IS NULL OR NOT {has_date})"
+    window = dated if date_from else f"({dated} OR u.ship_date IS NULL OR NOT {has_date})"
+    columns = "o.id AS order_id, o.order_no, o.pickup_time, o.customer, o.quantity_text, o.urgent, o.missing_fields, o.fleet_type"
     rows = db.rows(
         conn,
-        f"SELECT o.id AS order_id, o.order_no, o.ship_date, o.pickup_time, o.customer, o.origin, o.destination, "
-        f"o.quantity_text, o.urgent, o.missing_fields, o.fleet_type, {has_date} AS dated "
+        f"SELECT u.*, {has_date} AS dated FROM ("
+        f"SELECT {columns}, o.ship_date, o.origin, o.destination, NULL AS trip_seq, 0 AS trip_count "
         f"FROM orders o WHERE o.status NOT IN ({closed}) "
-        "AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.order_id = o.id AND TRIM(t.driver) != '') "
-        f"AND {window} ORDER BY COALESCE(o.ship_date, ''), o.pickup_time, o.id",
+        "AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.order_id = o.id) "
+        "UNION ALL "
+        f"SELECT {columns}, COALESCE(NULLIF(TRIM(t.trip_date), ''), o.ship_date) AS ship_date, "
+        "COALESCE(NULLIF(t.origin, ''), o.origin) AS origin, COALESCE(NULLIF(t.destination, ''), o.destination) AS destination, "
+        "t.seq AS trip_seq, (SELECT COUNT(*) FROM trips c WHERE c.order_id = o.id) AS trip_count "
+        f"FROM trips t JOIN orders o ON o.id = t.order_id WHERE o.status NOT IN ({closed}) AND {_OPEN_TRIP}"
+        f") u WHERE {window} ORDER BY COALESCE(u.ship_date, ''), u.pickup_time, u.order_id, COALESCE(u.trip_seq, 0)",
         args,
     )
     groups: dict[str, list[dict[str, Any]]] = {title: [] for title in GROUP_TITLES}
@@ -73,6 +96,11 @@ def list_unassigned(conn: sqlite3.Connection, date_from: date | None, date_to: d
         title = _FLEET_GROUPS.get(fleet, GROUP_UNSET) if dated_row else GROUP_NO_DATE
         groups[title].append(row)
     return groups
+
+
+def trip_label(row: dict[str, Any]) -> str:
+    """一張單有好幾趟車次時，這一趟是「第 N 趟」；只有一趟（或還沒有車次）回空字串。"""
+    return f"第 {row['trip_seq']} 趟" if row.get("trip_seq") and (row.get("trip_count") or 0) > 1 else ""
 
 
 def ai_pending(conn: sqlite3.Connection) -> int:
@@ -162,6 +190,8 @@ def _line(row: dict[str, Any]) -> str:
     if row["pickup_time"]:
         text += row["pickup_time"] + " "
     text += row["customer"]
+    if label := trip_label(row):
+        text += " " + label
     if row["origin"] or row["destination"]:
         text += f" {_short(row['origin'])}→{_short(row['destination'])}"
     elif row["quantity_text"]:

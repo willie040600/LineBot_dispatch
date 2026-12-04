@@ -300,11 +300,12 @@ def _pick_trip(text: str, pool: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 def _today_unassigned(conn: sqlite3.Connection, today: date) -> list[dict[str, Any]]:
-    """今天出車、還沒結案（沒取消）、而且沒有任何車次填了司機的單，不分車隊、依單的先後排（`id` 是單的編號）。
-    查詢本身是私訊「未派」共用的 `unassigned.list_unassigned`（指定日期，所以不含漏派的與日期不明的）。"""
+    """今天還沒派的趟次（還沒結案、沒取消；有一趟派了司機的單，其他沒司機的趟照樣算），不分車隊，
+    依單的先後、第幾趟排（`id` 是單的編號）。查詢本身是私訊「未派」共用的 `unassigned.list_unassigned`
+    （指定日期，所以不含漏派的與日期不明的）。"""
     groups = unassigned.list_unassigned(conn, today, today)
     found = [{**row, "id": row["order_id"]} for rows in groups.values() for row in rows]
-    return sorted(found, key=lambda row: row["id"])
+    return sorted(found, key=lambda row: (row["id"], row["trip_seq"] or 0))
 
 
 def unassigned_reply(conn: sqlite3.Connection, driver: str, today: date) -> str:
@@ -312,7 +313,11 @@ def unassigned_reply(conn: sqlite3.Connection, driver: str, today: date) -> str:
     left = _today_unassigned(conn, today)
     if not left:
         return ""
-    lines = [f"・{o['order_no']} {o['customer']} {o['pickup_time']} {o['origin']}" for o in left[:UNASSIGNED_LIST_LIMIT]]
+    lines = [
+        "・" + " ".join(part for part in (o["order_no"], unassigned.trip_label(o)) if part)
+        + f" {o['customer']} {o['pickup_time']} {o['origin']}"
+        for o in left[:UNASSIGNED_LIST_LIMIT]
+    ]
     return f"{driver} 已空車，今天還有 {len(left)} 趟沒派：\n" + "\n".join(lines)
 
 

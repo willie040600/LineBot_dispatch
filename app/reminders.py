@@ -64,7 +64,8 @@ def _line(row: dict[str, Any], dated: bool) -> str:
     日期不明的單（出車日是空的或寫壞的）不顯示日期。"""
     day = row["ship_date"][5:].replace("-", "/") if dated else ""
     place = f"{row['origin']} → {row['destination']}" if row["origin"] or row["destination"] else ""
-    text = "・" + " ".join(part for part in (day, row["order_no"], row["customer"], row["pickup_time"], place) if part)
+    parts = (day, row["order_no"], unassigned.trip_label(row), row["customer"], row["pickup_time"], place)
+    text = "・" + " ".join(part for part in parts if part)
     return text + (f"（缺{row['missing_fields']}）" if row["missing_fields"] else "")
 
 
@@ -73,7 +74,7 @@ def check_asus(today: date) -> list[Outgoing]:
     """平日 16:45：下個工作日目前有幾趟（其中華碩幾趟），加上華碩今天的單還沒轉到大、小車群的。週末不發。
 
     舊機器人拿試算表的狀態「待轉發」判斷還沒轉；看板沒有這個狀態，最接近的是：還沒結案、車隊還沒指定大／小車、
-    而且還沒有任何車次填了司機（跟「未派」的第一組同一個意思）。「今天的單」看建單時間是不是今天（同舊機器人）。
+    而且還有沒派的趟（沒有車次，或有一趟沒司機；跟「未派」同一個定義，`unassigned.has_unassigned_trip_sql`）。「今天的單」看建單時間是不是今天（同舊機器人）。
     沒內容就不發（spec 5.11）：下個工作日沒有華碩的單、而且也沒有漏轉的單 → `[]`。（舊機器人這一則一定會發，
     spec 改成沒內容不發，省推播則數。）
     """
@@ -93,7 +94,7 @@ def check_asus(today: date) -> list[Outgoing]:
             "SELECT order_no, customer, quantity_text FROM orders "
             f"WHERE source_group_role = '華碩' AND status NOT IN ({closed}) AND substr(created_at, 1, 10) = ? "
             "AND fleet_type NOT IN ('大車', '小車') "
-            "AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.order_id = orders.id AND TRIM(t.driver) != '') "
+            f"AND {unassigned.has_unassigned_trip_sql('orders')} "
             "ORDER BY id",
             (*service.CLOSED_STATUSES, today.isoformat()),
         )

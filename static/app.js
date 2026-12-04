@@ -1201,6 +1201,7 @@
     return `<button type="button" class="unassigned-row" data-order-id="${esc(row.order_id)}">
       <span class="unassigned-row-top">
         <strong>${esc(row.order_no)}</strong>
+        ${row.trip_seq && row.trip_count > 1 ? `<span>第 ${esc(row.trip_seq)} 趟</span>` : ""}
         <span class="muted">${esc(unassignedWhen(row))}</span>
         ${row.urgent ? `<span class="badge badge-red">急單</span>` : ""}
         ${row.missing_fields ? `<span class="badge badge-yellow">缺${esc(row.missing_fields)}</span>` : ""}

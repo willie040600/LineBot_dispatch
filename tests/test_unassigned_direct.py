@@ -152,7 +152,7 @@ def test_unassigned_groups(isolated_db):
     assert groups["還沒轉到大、小車群"][0] == {
         "order_id": unset["id"], "order_no": unset["order_no"], "ship_date": day(), "pickup_time": "09:00",
         "customer": "未指定車隊", "origin": "測試甲倉", "destination": "測試乙倉", "quantity_text": "4 件",
-        "urgent": True, "missing_fields": "重量",
+        "urgent": True, "missing_fields": "重量", "trip_seq": None, "trip_count": 0,  # 還沒有車次：整張單算一趟
     }
     assert assigned["id"] not in [o["order_id"] for rows in groups.values() for o in rows]
 
@@ -211,6 +211,98 @@ def test_today_unassigned_shares_the_query(isolated_db):
     with db.reading() as conn:
         found = dispatch._today_unassigned(conn, clock.today())
     assert [o["id"] for o in found] == [plain["id"], big["id"]]  # 不分車隊，依單的先後
+
+
+# ---------------------------------------------------------------- 以趟計算（final review Important 6）
+def add_empty_trip(order: dict, **data) -> None:
+    """看板加一趟還沒填司機的車次（拆車或跨日回程）。"""
+    current = service.get_order_by_id(order["id"], include_audit=False)
+    service.add_trip(order["id"], {"version": current["version"], **data})
+
+
+def all_rows(groups: dict) -> list[dict]:
+    return [o for rows in groups.values() for o in rows]
+
+
+def test_partially_dispatched_order_still_lists_the_trip_without_a_driver(isolated_db):
+    """探測重現：兩趟的單、一趟有司機 → 以前整張單都不算未派（list 回 0 筆）。"""
+    order = make_order(customer="拆車的單", fleet_type="大車")
+    dispatch_to(order["id"])
+    add_empty_trip(order)
+
+    rows = all_rows(listing(None, clock.today()))
+
+    assert [(o["order_id"], o["trip_seq"], o["trip_count"]) for o in rows] == [(order["id"], 2, 2)]
+
+
+def test_each_trip_without_a_driver_is_counted_and_uses_its_own_date(isolated_db):
+    order = make_order(customer="來回的單", ship_date=day())
+    add_empty_trip(order)  # 去程：今天
+    add_empty_trip(order, leg_type="return", trip_date=day(2))  # 回程：後天
+    plain = make_order(customer="還沒建車次的單", ship_date=day())
+
+    today_rows = all_rows(listing(clock.today(), clock.today()))
+    upcoming_rows = all_rows(listing(None, clock.today() + timedelta(days=3)))
+
+    assert [(o["order_id"], o["trip_seq"]) for o in today_rows] == [(order["id"], 1), (plain["id"], None)]
+    assert [(o["order_id"], o["trip_seq"], o["ship_date"]) for o in upcoming_rows] == [
+        (order["id"], 1, day()), (plain["id"], None, day()), (order["id"], 2, day(2))]
+
+
+def test_trip_that_is_not_pending_or_has_a_driver_is_not_unassigned(isolated_db):
+    order = make_order(customer="都派了")
+    dispatch_to(order["id"])
+    dispatch_to(order["id"], "測試阿華")  # 第二台車
+    assert all_rows(listing(None, clock.today())) == []
+
+
+def test_report_and_reminder_and_driver_reply_mark_the_trip_number(isolated_db):
+    from app import reminders
+
+    order = make_order(customer="拆車的單", fleet_type="大車", pickup_time="09:00")
+    dispatch_to(order["id"])
+    add_empty_trip(order)
+    single = make_order(customer="一趟的單", fleet_type="大車", pickup_time="10:00")
+
+    groups = listing(None, clock.today())
+    report = unassigned.format_report("今天", groups, 0)
+    assert "拆車的單 第 2 趟 " in report and "一趟的單 測試甲倉" in report and "第 1 趟" not in report
+
+    [notice] = reminders.remind_today(clock.today())
+    assert f"{order['order_no']} 第 2 趟 拆車的單" in notice.text and "第 1 趟" not in notice.text
+
+    with db.reading() as conn:
+        reply_text = dispatch.unassigned_reply(conn, "測試阿明", clock.today())
+    assert reply_text.startswith("測試阿明 已空車，今天還有 2 趟沒派")
+    assert f"・{order['order_no']} 第 2 趟 拆車的單" in reply_text and f"・{single['order_no']} 一趟的單" in reply_text
+
+
+def test_daily_summary_counts_unassigned_trips(isolated_db):
+    from app import reminders
+
+    order = make_order(customer="拆車的單", fleet_type="大車")
+    dispatch_to(order["id"])
+    add_empty_trip(order)
+    reminders.daily_summary(clock.today())
+    with db.reading() as conn:
+        assert db.one(conn, "SELECT unassigned FROM daily_summaries")["unassigned"] == 1
+
+
+def test_check_asus_lists_an_unforwarded_order_with_a_trip_still_without_a_driver(isolated_db):
+    from app import reminders
+
+    today = clock.today()
+    while today.weekday() >= 5:  # 16:45 的華碩核對只在平日
+        today += timedelta(days=1)
+    with clock.at(f"{today.isoformat()}T10:00:00"):
+        order = make_order(customer="華碩經銷丙", source_group_role="華碩", ship_date=today.isoformat())
+        add_empty_trip(order, fleet_type="未指定")
+        add_empty_trip(order, fleet_type="未指定")
+        with db.transaction() as conn:  # 第一趟在看板上派了司機，第二趟還沒；車隊仍是未指定
+            conn.execute("UPDATE trips SET driver = '測試阿明', status = 'dispatched' WHERE order_id = ? AND seq = 1",
+                         (order["id"],))
+        [notice] = reminders.check_asus(today)
+    assert order["order_no"] in notice.text
 
 
 # ---------------------------------------------------------------- 報告文字

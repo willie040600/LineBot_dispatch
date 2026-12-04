@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -33,6 +34,11 @@ ACTIVE_ROLES = ("華碩", "專車", "客戶", "大車", "小車")
 GROUP_ROLES = ("ignored", *ACTIVE_ROLES)
 INTAKE_TYPES = ("text", "image", "file")
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
+# 同一則事件處理失敗幾次就不再重試、改放進收件匣（`_park_poison_event`）；拉取每 10 秒一次，5 次約一分鐘，
+# 足夠吸收暫時性的資料庫鎖住。次數只記在記憶體（event_id → 次數）。
+POISON_FAILURES = 5
+_event_failures: dict[str, int] = {}
+_failures_lock = threading.Lock()
 LINE_CONTENT_URL = "https://api-data.line.me/v2/bot/message/{message_id}/content"
 
 # 看板產生的標準訊息一定是「#1201-001 v3」這種「單號＋版本」格式。
@@ -356,10 +362,50 @@ def _prefetch(n: dict[str, Any], fetch_media: bool) -> dict[str, Any]:
     return extra
 
 
+def _count_failure(event_id: str) -> int:
+    """這則事件又處理失敗一次，回傳累計幾次（只記在記憶體：程式重開就重算，最多多試幾輪）。"""
+    with _failures_lock:
+        _event_failures[event_id] = _event_failures.get(event_id, 0) + 1
+        return _event_failures[event_id]
+
+
+def _clear_failures(event_id: str) -> None:
+    with _failures_lock:
+        _event_failures.pop(event_id, None)
+
+
+def _park_poison_event(n: dict[str, Any], exc: Exception) -> tuple[str | None, list[line_send.Outgoing]] | None:
+    """同一則事件失敗滿 POISON_FAILURES 次（跨好幾輪拉取，暫時性的資料庫鎖住已經吸收掉了）：不再跑機器人規則，
+    只記一列 pending 事件（放進收件匣請人工處理），讓呼叫端確認刪除、後面的事件照常處理，並通知提醒對象一次
+    （之後中繼站重送也只會被當成重複的事件）。連這一列都寫不進去就回 None，照舊停下、下次再試。
+    只記例外的類別，不記訊息（可能夾帶訊息內容）。"""
+    note = f"處理失敗（{exc.__class__.__name__}），請人工處理"
+    try:
+        with db.transaction() as conn:
+            if _event_exists(conn, n["event_id"]):
+                return None, []
+            db.insert(conn, "line_events", {
+                "event_id": n["event_id"], "group_id": n["group_id"], "user_id": n["user_id"],
+                "message_id": n["message_id"], "quoted_message_id": n["quoted_message_id"],
+                "msg_type": n["msg_type"], "raw_text": n["raw_text"], "status": "pending", "note": note,
+                "received_at": n["received_at"], "created_at": clock.now_iso(),
+            })
+    except Exception:
+        logger.exception("LINE 事件 %s 失敗太多次，連放進收件匣都寫不進去，稍後重試", n["event_id"])
+        return None
+    _clear_failures(n["event_id"])
+    logger.warning("LINE 事件 %s 處理失敗 %s 次，已放進收件匣請人工處理", n["event_id"], POISON_FAILURES)
+    return "pending", [line_send.Outgoing(
+        "notify", f"有一則 LINE 訊息處理失敗 {POISON_FAILURES} 次（{exc.__class__.__name__}），"
+                  f"已放進收件匣請人工處理：{_snippet(n['raw_text'])}")]
+
+
 def ingest_line_events(events: list[dict[str, Any]], *, fetch_media: bool = True) -> dict[str, Any]:
     """處理一批事件；回傳統計與 processed_ids（可以向中繼站確認刪除的事件編號）。
 
     任一事件寫入失敗就停下，後面的事件不確認，下次拉取會依原順序重試。
+    同一則事件累計失敗 POISON_FAILURES 次（一直丟例外的「毒事件」）就不再重試：記成 pending 事件請人工處理、
+    確認刪除並通知提醒對象一次（`_park_poison_event`），不然它會永遠卡在中繼站佇列最前面，所有群組的訊息都進不來。
     """
     result: dict[str, Any] = {
         "received": len(events or []), "inserted": 0, "duplicates": 0, "invalid": 0,
@@ -384,10 +430,15 @@ def ingest_line_events(events: list[dict[str, Any]], *, fetch_media: bool = True
         try:
             extra = _prefetch(n, fetch_media)
             status, outgoing = _store_event(n, extra.pop("media"), **extra)
-        except Exception:
+        except Exception as exc:
             logger.exception("LINE 事件 %s 寫入失敗，稍後重試", n["event_id"])
-            result["failed_ids"].append(n["event_id"])
-            break
+            parked = _park_poison_event(n, exc) if _count_failure(n["event_id"]) >= POISON_FAILURES else None
+            if parked is None:
+                result["failed_ids"].append(n["event_id"])
+                break
+            status, outgoing = parked
+        else:
+            _clear_failures(n["event_id"])
         # 事件已經提交才發話；deliver 自己會開寫入交易。送不出去只記 log，事件照樣確認，不會重收重建。
         try:
             line_send.deliver(outgoing)

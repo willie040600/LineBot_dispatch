@@ -24,6 +24,16 @@ _next_ts = [1765000000000]
 
 
 @pytest.fixture(autouse=True)
+def _fresh_event_failures():
+    """收件流程記在記憶體的「事件失敗次數」不能跨測試累積（各測試的事件編號會重複）。"""
+    from app import line_ingest
+
+    line_ingest._event_failures.clear()
+    yield
+    line_ingest._event_failures.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_line_retry_wait(monkeypatch):
     """連不上 LINE 時 `line_send` 會等 1、3 秒再重試；測試一律不真的等（要看等了多久的測試自己再換掉 `_sleep`）。"""
     monkeypatch.setattr(line_send, "_sleep", lambda seconds: None)

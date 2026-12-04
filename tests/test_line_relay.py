@@ -393,6 +393,69 @@ def test_puller_does_not_ack_when_ingest_fails(monkeypatch):
     assert result["ok"] and result["ingest"]["failed_ids"] == ["f-1"] and acked == []
 
 
+def _poison(monkeypatch, bad_id: str) -> None:
+    """機器人規則處理 `bad_id` 這則事件時每次都丟 ValueError（模擬某條路徑有固定會出錯的 bug）。"""
+    from app import bot_router
+
+    real = bot_router.execute
+
+    def execute(conn, n, decision, media, member_name):
+        if n["event_id"] == bad_id:
+            raise ValueError("固定會出錯的 bug")
+        return real(conn, n, decision, media, member_name)
+
+    monkeypatch.setattr(bot_router, "execute", execute)
+
+
+def _outbox() -> list[dict]:
+    with db.reading() as conn:
+        return db.rows(conn, "SELECT * FROM line_outbox ORDER BY id")
+
+
+def test_poison_event_is_parked_after_five_failures_and_the_queue_moves_on(monkeypatch):
+    """final review Important 3：一則事件每次處理都丟例外，失敗 5 次後不再跑機器人規則，
+    改成記一列 pending 事件（請人工處理）、確認刪除、通知提醒對象一次，後面的事件照常處理。"""
+    set_role(GROUP, "專車")
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO settings (key, value, updated_at) VALUES ('提醒對象ID', 'Uboss-1', '2026-12-01')")
+    _poison(monkeypatch, "p-1")
+    batch = [text_event("p-1", "客戶：測試精密 提貨：測試甲倉"), text_event("ok-2", CHAT_TEXT)]
+
+    for _ in range(4):
+        result = line_ingest.ingest_line_events(batch, fetch_media=False)
+        assert result["failed_ids"] == ["p-1"] and result["processed_ids"] == []
+
+    result = line_ingest.ingest_line_events(batch, fetch_media=False)
+    assert result["failed_ids"] == [] and result["processed_ids"] == ["p-1", "ok-2"]
+    bad = event_row("p-1")
+    assert bad["status"] == "pending" and bad["note"] == "處理失敗（ValueError），請人工處理"
+    assert event_row("ok-2")["status"] == "pending"  # 後面那則照常進收件匣
+    [push] = [m for m in _outbox() if m["kind"] == "push"]
+    assert push["target"] == "Uboss-1" and "ValueError" in push["text"] and "收件匣" in push["text"]
+
+    again = line_ingest.ingest_line_events(batch, fetch_media=False)  # 中繼站重送：已記錄，不再通知
+    assert again["duplicates"] == 2 and len([m for m in _outbox() if m["kind"] == "push"]) == 1
+
+
+def test_event_that_recovers_before_five_failures_is_processed_normally(monkeypatch):
+    set_role(GROUP, "專車")
+    calls = {"n": 0}
+    real = line_ingest._store_event
+
+    def flaky(n, media, **extra):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise RuntimeError("database is locked")
+        return real(n, media, **extra)
+
+    monkeypatch.setattr(line_ingest, "_store_event", flaky)
+    batch = [text_event("f-1", CHAT_TEXT)]
+    assert line_ingest.ingest_line_events(batch, fetch_media=False)["failed_ids"] == ["f-1"]
+    assert line_ingest.ingest_line_events(batch, fetch_media=False)["failed_ids"] == ["f-1"]
+    result = line_ingest.ingest_line_events(batch, fetch_media=False)
+    assert result["processed_ids"] == ["f-1"] and event_row("f-1")["note"] != "處理失敗（RuntimeError），請人工處理"
+
+
 def test_background_thread_starts_and_stops_cleanly():
     set_role()
     acked: list[list[str]] = []

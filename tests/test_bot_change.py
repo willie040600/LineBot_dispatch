@@ -856,6 +856,18 @@ def test_relative_shift_without_ai_result_for_the_extra_order_is_skipped_without
     assert "其餘原單沒動" in jobs()[0]["result_note"]
 
 
+def test_a_request_to_notify_a_day_earlier_does_not_move_the_dates(bot_db, monkeypatch):
+    # 「請提前一天通知司機」是叫人提早通知，不是把日期往前移
+    fake_ai(monkeypatch, [live_read()])
+    order = live_order(delivery_date="2026-12-08")
+
+    reply("e-change", "【異動】請提前一天通知司機")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-04" and after["delivery_date"] == "2026-12-08"
+
+
 def test_relative_shift_is_plain_calendar_days_not_workdays(bot_db, monkeypatch):
     # 12/4 是週五：延後一天是週六 12/5，不是下個工作日
     fake_ai(monkeypatch, [live_read()])

@@ -92,10 +92,11 @@ CHECK_SUFFIX = "請核對"  # missing 裡「取貨地點請核對」這類提醒
 # 日期從原文取（每個群組都一樣）：原文寫明的「月/日」；前後不能黏著數字或另一個斜線（年份、小數、分數）。
 # 用小數點寫的（12.5）後面接貨量單位或「前、後、點、時」的是貨量或時間（5.2 才、10.30 前），不是日期
 EXPLICIT_DATE = re.compile(r"(?<![\d./／])(\d{1,2})([/／.])(\d{1,2})(?![\d/／])")
-# 貨量單位：「1/2 板」「5.2 才」不是日期。小數點的寫法（10.30前）另外還排除時間字「前後點時」，斜線的不排除（「12/5前」是日期）
-_CARGO_UNITS = "才|板|件|張|箱|噸|公斤|公噸|kg|立方|cbm|%|％|桶|袋"
-CARGO_UNIT = re.compile(rf"\s*(?:{_CARGO_UNITS})", re.I)
-QUANTITY_UNIT = re.compile(rf"\s*(?:{_CARGO_UNITS}|前|後|點|時)", re.I)
+QUANTITY_UNIT = re.compile(r"\s*(?:才|板|件|張|箱|噸|公斤|公噸|kg|立方|cbm|%|％|桶|袋|前|後|點|時)", re.I)
+# 【異動】位移判斷「有沒有寫明確日期」時，斜線數字後面緊跟（只隔空白）貨量單位的（「1/2 板」）不算日期。
+# 比 QUANTITY_UNIT 窄：沒有時間字（「12/5前」是日期）；「板橋」（地名）、「件數」不算單位；「張」是姓，整個不收。
+# 日期從原文取的規則（fix_dates_from_text）不用這個：斜線寫的月/日在那裡一律是日期
+SLASH_QUANTITY_UNIT = re.compile(r"\s*(?:才|板(?!橋)|件(?!數)|箱|噸|公斤|公噸|kg|立方|cbm|%|％|桶|袋)", re.I)
 PICKUP_WORDS = "提貨|取貨"
 DELIVERY_WORDS = "交貨|到貨|送貨|送達|配送時間|配送"
 WEEKDAY_WORD = re.compile(r"(?:週|周|星期|禮拜)([一二三四五六日天])")
@@ -115,6 +116,9 @@ SHIFT_TARGETS = {"提貨": "pickup", "取貨": "pickup", "出車": "pickup", "�
 SHIFT_KEYWORD = re.compile("|".join(SHIFT_TARGETS))
 SHIFT_KEYWORD_REACH = 8
 SHIFT_CLAUSE_BREAK = re.compile(r"[，,。；;、\n]")
+# 沒有關鍵字的位移（「延後一天」）：「N 天」後面到這一句結束只能是空白、語氣字（了喔哦吧啦）、!！~，才算「全部延後」；
+# 後面還接了別的事（「請提前一天通知司機」「提前一天出發」）是別的意思。有關鍵字的句子不看後面
+SHIFT_CLOSING = re.compile(r"[\s了喔哦吧啦!！~]*")
 SHIFT_EARLIER = ("提前", "提早", "往前")
 SHIFT_NUMBERS = {"一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
@@ -220,14 +224,16 @@ def asus_heading_date(text, today):
     return f"{day:%Y/%m/%d}" if day else ""
 
 
-def explicit_dates(text, today):
+def explicit_dates(text, today, *, skip_slash_quantity=False):
     """原文裡寫明的「月/日」，依出現順序回傳 [(日期, 起, 迄)]；年份規則同未派查詢（`unassigned.resolve_month_day`）。
 
-    時間（10:00）、貨量（5.2 才）、不是真的日期（13/45）都不算。
+    時間（10:00）、貨量（5.2 才）、不是真的日期（13/45）都不算。斜線寫的月/日一律是日期；
+    只有 `skip_slash_quantity=True`（【異動】位移判斷用）才把「1/2 板」這種貨量排除（`SLASH_QUANTITY_UNIT`）。
     """
     found = []
     for m in EXPLICIT_DATE.finditer(text):
-        if (QUANTITY_UNIT if m.group(2) == "." else CARGO_UNIT).match(text, m.end()):
+        unit = QUANTITY_UNIT if m.group(2) == "." else SLASH_QUANTITY_UNIT if skip_slash_quantity else None
+        if unit and unit.match(text, m.end()):
             continue
         day = unassigned.resolve_month_day(int(m.group(1)), int(m.group(3)), today)
         if day:
@@ -263,10 +269,11 @@ def relative_date_shift(text, today):
     * 天數：延後、往後、順延、延到後、延（單獨）是正的，提前、提早、往前是負的；數字可以是阿拉伯數字或中文一到十、兩。
     * 對象："pickup"（提貨、取貨、出車、裝貨）、"delivery"（交貨、送貨、到貨、配送）。關鍵字在同一句裡、動詞前 8 個字內找，
       中間可以夾別的字（交貨日、交貨要、交貨的時間）；一句裡有兩種關鍵字取離動詞最近的。同一句沒有關鍵字，對象是 "both"
-      （兩個日期都要動，單上沒填的那個由呼叫端略過）。
+      （兩個日期都要動，單上沒填的那個由呼叫端略過），但「N 天」後面到這一句結束只能是空白、了喔哦吧啦、!！~
+      （`SHIFT_CLOSING`）：「延後一天」「全部延後一天了」算位移，「請提前一天通知司機」「提前一天出發」不算。
     * 只看異動內容（原文裡的字不算）。異動內容有寫明確的「月/日」，以那個日期為準：這個日期同一句裡最近的關鍵字
       是哪個欄位，那個欄位就不套位移，另一個欄位照位移；那一句沒有關鍵字就所有位移都不套（回空 list）。
-      貨量的「1/2 板」不算日期。
+      貨量的「1/2 板」不算日期（`SLASH_QUANTITY_UNIT`，只在這裡判斷用；「板橋」「件數」「張」不算貨量單位）。
     位移的底是呼叫端那張單「目前」的日期，不是 AI 讀出的日期（見 `bot_apply._shift_dates`）。
     """
     _, change = split_change(text)
@@ -275,7 +282,7 @@ def relative_date_shift(text, today):
     clauses = _shift_clauses(change)
     blocked = set()  # 有明確日期的欄位
     for clause in clauses:
-        for _, start, end in explicit_dates(clause, today):
+        for _, start, end in explicit_dates(clause, today, skip_slash_quantity=True):
             field = _nearest_keyword(clause, start, end, before_only=False)
             if field is None:
                 return []  # 明確日期不知道屬於哪個欄位：保守起見所有位移都不套
@@ -287,6 +294,8 @@ def relative_date_shift(text, today):
             if not days:
                 continue
             target = _nearest_keyword(clause, m.start(), m.start(), before_only=True)
+            if target is None and not SHIFT_CLOSING.fullmatch(clause[m.end():]):
+                continue  # 沒有關鍵字、後面又接了別的事（請提前一天通知司機、提前一天出發）：不是日期位移
             fields = [target] if target else ["pickup", "delivery"]
             fields = [f for f in fields if f not in blocked]
             if fields:

@@ -17,7 +17,7 @@
 - **前端**：零前端打包依賴（HTML5 + Tailwind CDN 或內嵌乾淨 CSS + 原生 ES Module JS，離線內網也完全正常美觀！**務必使用自包含內嵌 CSS，不要依賴外網 CDN，確保純內網斷網也能完美顯示**），支援桌面寬螢幕（四欄看板）與手機響應式檢視。
 - **本機 AI 連接器（`app/ai_draft.py`）**：
   - 預設連接 `http://127.0.0.1:8088/v1/chat/completions`（可透過環境變數 `BONSAI_API_URL` 設定，亦提供 `--start-bonsai` 或一鍵檢測狀態燈號）。
-  - 呼叫本機 `1-bit Bonsai 27B`（PrismML `llama-server`，透過環境變數 `LINE_BENCH_ASSETS` 指定本機唯讀模型路徑，預設 `~/line_bench`）解析貼上的文字或上傳的表格截圖，回傳結構化草稿 JSON。
+  - 呼叫本機 `1-bit Bonsai 27B`（PrismML `llama-server`，用環境變數 `BONSAI_SERVER_EXE`、`BONSAI_MODEL`、`BONSAI_MMPROJ` 指定 llama-server 與兩個模型檔的路徑，沒設就用專案資料夾底下的 `engines/llama.cpp/`、`models/bonsai-27b/`）解析貼上的文字或上傳的表格截圖，回傳結構化草稿 JSON。
   - 若 `llama-server` 未啟動或逾時，明確回傳 `status="offline"` 與友善提示「本機 AI 離線，已切換為手動建單／規則解析模式」，並提供決定性文字／Excel 規則解析器作為即時離線備援（讓沒有開 GPU 時也能體驗貼文字／上傳 Excel 自動抽欄位＋護欄抓錯！）。
 
 ## 3. 必須實作的核心業務功能（全部以 100% 虛構匿名範例資料呈現）

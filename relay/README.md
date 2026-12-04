@@ -36,12 +36,11 @@ npx wrangler deploy
 
 ## 看板端設定
 
-啟動看板前設定兩個環境變數（單一程序執行，見專案 README）：
+在專案根目錄的 `local_settings.env` 填兩個值（從 `local_settings.env.example` 複製；這個檔不進 git），再重開啟動器（雙擊 `start_board.bat`；看板單一程序執行，見專案 README）：
 
-```bash
-LINE_RELAY_URL=https://taisong-line-relay.你的帳號.workers.dev \
-LINE_RELAY_KEY=與RELAY_PULL_KEY相同的值 \
-./start_mvp.sh
+```
+LINE_RELAY_URL=https://taisong-line-relay.你的帳號.workers.dev
+LINE_RELAY_KEY=與RELAY_PULL_KEY相同的值
 ```
 
 若要讓看板下載群組內的圖片／檔案，另外設定 `LINE_CHANNEL_ACCESS_TOKEN`。

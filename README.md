@@ -33,6 +33,7 @@
    ```powershell
    .venv\Scripts\python -m pytest -q -p no:cacheprovider
    ```
+   Bonsai 正在 8088 跑的時候，`test_v15_local_ai_toggle_endpoints_handle_missing_assets_cleanly` 這一個會失敗，是已知的環境問題，不是程式錯誤（見[怎麼跑測試](#怎麼跑測試)）。
 3. 複製設定檔範本（`local_settings.env` 不進 git，金鑰只放在那裡）：
    ```powershell
    Copy-Item local_settings.env.example local_settings.env
@@ -181,7 +182,7 @@ cd relay
 ```powershell
 npx.cmd wrangler login
 ```
-部署步驟看 [`relay/README.md`](relay/README.md)（注意：該檔裡「看板端設定」那一段還是舊的 `start_mvp.sh` 寫法，現在改放 `local_settings.env`）。
+部署步驟看 [`relay/README.md`](relay/README.md)；看板端的 `LINE_RELAY_URL`、`LINE_RELAY_KEY` 放 `local_settings.env`。
 
 > **PowerShell 小提醒**：很多公司電腦會擋 `.ps1`，所以指令打 `npx.cmd`，不要打 `npx`；專案的 `.ps1` 用 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` 執行（只對這一次有效，不會改系統設定）。
 
@@ -231,7 +232,7 @@ Start-ScheduledTask -TaskName TaisongBoard
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\unregister_autostart.ps1
 ```
-移除不會停掉正在跑的看板。看板當掉自動重開靠 `launcher.py`，不靠排程工作（排程的重開只管「啟動失敗」）。同一時間只會有一個啟動器：已經在跑時再雙擊 `start_board.bat`，第二個會直接離開。
+移除不會停掉正在跑的看板。看板或 Bonsai 當掉的自動重開全靠 `launcher.py`；排程工作只負責登入時啟動一次，不會重開任何東西。同一時間只會有一個啟動器：已經在跑時再雙擊 `start_board.bat`，第二個會直接離開。
 
 **Bonsai 歸誰管**：啟動器在跑的時候，Bonsai 歸啟動器管。啟動器給看板的環境變數 `TAISONG_BONSAI_OWNER=launcher`，看板的「啟動本機 AI」按鈕因此完全不會自己開 AI。啟動前和重開前，啟動器都先探測 `/health`：只要有任何 HTTP 回應（200，或模型載入中的 503），就代表已經有人開著，沿用它，**絕不再開第二個 `llama-server`**。
 
@@ -332,10 +333,10 @@ npx.cmd wrangler tail
 | 16:45 平日 | 下個工作日趟數和華碩還沒轉的單（`時間_華碩核對`） |
 | 17:30 | 未來 3 天沒派的提醒（`時間_未來未派`） |
 | 22:00 | 寫每日總表（`時間_每日總表`） |
-| 03:00 | 自動結案：車次日期已過、**而且已派司機**的車次標完成；日期已過但沒派司機的不結案，留在未派清單 |
+| 03:00 | 自動結案：車次日期已過、**而且已派司機**的車次標完成；日期已過但沒派司機的不結案，留在未派清單。車次早已全部完成（司機回報結束）、母單卻停在進行中、日期都過了的單也一併結案（換車交接、異動待通知中的不結） |
 | 週日 03:10 | 清理：訊息紀錄和發話紀錄留 90 天、完成的 AI 工作留 7 天 |
 
-錯過的排程（電腦關機）**不補發**：超過排定時間 10 分鐘就只記錄、不執行，避免開機才收到昨晚的提醒。沒內容就不發。
+錯過的提醒（電腦關機）**不補發**：超過排定時間 10 分鐘就只記錄、不執行，避免開機才收到昨晚的提醒。沒內容就不發。例外是自動結案和清理：它們不發訊息，當天錯過了（筆電夜裡睡眠）就在開機後第一次檢查時補跑；週日整天沒開機，清理就等下個週日。「未派」以**趟**計算：一張單有一趟派了司機，其他沒司機的趟照樣列出（多趟的單標「第 N 趟」）。
 
 **AI 的部分**：
 
@@ -361,9 +362,9 @@ npx.cmd wrangler tail
 | `LINE_CHANNEL_ACCESS_TOKEN` | 空 | 回覆、推播、下載群組圖片與檔案、查群組與成員名稱都要用 |
 | `LINE_DEFAULT_TO` | 空 | 只給看板原本的手動「LINE 提醒」按鈕用的發送對象，機器人的發話不看這個 |
 | `TAISONG_DEMO_MODE` | `1`（沒設時） | 設 `0` 關掉示範資料與「重設」按鈕。`local_settings.env.example` 裡已經寫 `0` |
-| `BONSAI_API_URL` | `http://127.0.0.1:8088` | 看板連 Bonsai 的位址；沒設時啟動器用 `BONSAI_PORT` 組出來 |
+| `BONSAI_API_URL` | `http://127.0.0.1:8088` | 看板連 Bonsai 的位址。**設了就以它為準**：啟動器從它取出埠號，蓋掉 `BONSAI_PORT`；沒設時才用 `BONSAI_PORT` 組出來 |
 | `BONSAI_SERVER_EXE`、`BONSAI_MODEL`、`BONSAI_MMPROJ` | 空（用 `engines/`、`models/` 底下的預設位置） | `llama-server.exe`、主模型、影像投影模型的完整路徑 |
-| `BONSAI_PORT` | `8088` | `start_bonsai.bat` 聽的埠號 |
+| `BONSAI_PORT` | `8088` | `start_bonsai.bat` 聽的埠號（有設 `BONSAI_API_URL` 時，啟動器改用那個位址的埠號） |
 | `BONSAI_MAX_TOKENS` | 空（用 4096） | 讀單輸出 token 上限；要正整數，設錯就用預設值。改 `--ctx-size`（`start_bonsai.bat`，目前 8192）時一起檢查 |
 | `HOST`、`PORT` | `0.0.0.0`、`8090` | 看板聽的位址與埠（啟動器讀） |
 
@@ -423,7 +424,9 @@ npx.cmd wrangler tail
 
 - 看板只在機器人被加入群組（`join` 事件）時才查群組名稱。機器人原本就在的群組沒有名稱，要到「群組角色設定」自己填名稱和角色。
 - 查群組名稱遇到暫時性連線失敗時不會重試，名稱可能一直是空的，同樣手動填。
-- 只延後取貨日（例如「提貨延後一天」）造成交貨日早於取貨日時，看板沒有提醒。
+- 【異動】是讓 AI 重讀「原訊息＋這次的異動」，再把讀到有值的欄位寫回單上。所以同一張單的第二則【異動】可能把第一則改過的欄位改回原訊息的寫法，行政在看板上改正過的欄位也可能被下一則【異動】蓋回去（單還是「已核對」）。收到第二則以後的【異動】，或改正過的單又有【異動】，請回看板核對一次。
+- 【取消】排在讀單之後時，讀單仍會先發「急單」通知、私訊客戶，下一筆才取消（客戶可能收到一則矛盾的私訊）。
+- 從看板新增或修改司機、LINE 自動建司機，都沒有寫稽核紀錄；`PATCH /api/drivers` 送 `"active": null` 會停用司機。
 
 ---
 
@@ -451,7 +454,9 @@ npx.cmd wrangler tail
 | 公司電腦「已停用指令碼執行」 | 指令打 `npx.cmd`；`.ps1` 用 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` |
 | 推播額度用完 | 回覆不算額度，推播才算。少加提醒對象、少排定時提醒，必要時關掉 `LINE發話` |
 | 訊息被重複處理、或同一則建出兩張單 | 看板一定要單一程序（`--workers 1`）；LINE 重送、中繼站重送、程式重啟靠 `webhookEventId` 和 `ai_jobs` 的 `UNIQUE(event_id, type)` 去重，不需要人處理 |
-| Windows 排程「當掉自動重開」沒用 | 排程的重開只管「啟動失敗」，所以重開交給 `launcher.py` |
+| 收件匣出現備註「處理失敗（…），請人工處理」的訊息 | 那則 LINE 事件處理時一直出錯，連續 5 次後看板把它放進收件匣、通知提醒對象，後面的訊息照常處理（不會整條卡住）。看 `logs/` 的錯誤，再手動處理那則訊息 |
+| AI 工作變「錯誤」，錯誤寫「本機 AI 連續 5 次處理這則就出錯（/health 正常）」 | 某一則訊息每次都讓 `llama-server` 出錯或崩潰。為了不卡住後面的工作，同一筆累計 5 次就算一次失敗（滿 3 次失敗變錯誤）。看那則原文，必要時手動建單 |
+| Windows 排程「當掉自動重開」沒用 | 排程工作沒有設任何重開，只在登入時啟動一次；當掉的重開交給 `launcher.py` |
 | 刪掉 `local_settings.env` 後看板全用預設值 | 沒有 LINE 金鑰就不拉訊息、不發話；`TAISONG_DEMO_MODE` 沒設會回到示範模式（空資料庫會自動塞 5 筆示範單） |
 
 ---

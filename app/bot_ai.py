@@ -76,6 +76,8 @@ PERIOD = "上午|下午|中午|早上|晚上|傍晚"
 # 減號不算：「14-16」「9-12」是時段，不是日期。小數點後面接「前」「點」這類時間字（「10.30前」）也不是日期，見 looks_like_date
 DATE_LIKE = re.compile(r"\d{1,2}\s*[/／.]\s*\d{1,2}|今天|今日|明天|明日|後天|(?:週|周|星期|禮拜)[一二三四五六日天]")
 TIME_PART = re.compile(r"\d{1,2}\s*[:：點]")
+# 【異動】內容裡寫明的時刻：「16:00」「9:30前」「下午 4 點」「下午 4 點半前」（時段字、前後可有可無）
+CHANGE_TIME = re.compile(rf"(?:(?:{PERIOD})\s*)?\d{{1,2}}\s*(?:[:：]\s*\d{{2}}|點(?:半|\s*\d{{1,2}}\s*分)?)(?:\s*(?:之前|以前|前|後))?")
 # 整個值只是欄位標籤（「提貨」「交貨時間」）：小模型把標題字抄進時間欄，它在原文裡，所以也要另外擋
 LABEL_ONLY = re.compile(r"(?:提貨|取貨|交貨|到貨|送貨|送達|配送)(?:日期|時間|時段)?\s*[:：]?")
 # 華碩材積彙總的標題：第一個非空白行開頭是「月/日」，例如「12/4 材積」
@@ -284,6 +286,19 @@ def change_explicit_dates(change, today):
     return written, unknown
 
 
+def change_explicit_times(change):
+    """異動內容裡寫明的時刻各屬於哪個欄位 → {"pickup"／"delivery": 原文寫法}；規則同 `change_explicit_dates`：
+    一句一句看，時刻屬於同一句裡離它最近的欄位關鍵字，同一個欄位寫了好幾次取最後一個，那一句沒有關鍵字就不算。
+    小模型讀「交貨時間改 16:00」常照抄原文的舊時間，所以用規則補。"""
+    written = {}
+    for clause in _shift_clauses(change):
+        for m in CHANGE_TIME.finditer(clause):
+            field = _nearest_keyword(clause, m.start(), m.end(), before_only=False)
+            if field:
+                written[field] = m.group(0).strip()
+    return written
+
+
 def has_shift_verb(text):
     """【異動】內容裡有沒有「延後／提前 N 天」這類位移的字（不管套不套得上）；不是異動工作回 False。"""
     _, change = split_change(text)
@@ -359,12 +374,13 @@ def fix_dates_from_text(o, text, today, change_dates=True):
     交貨日：關鍵字（交貨、到貨、送貨、送達、配送）旁邊的日期，沒有的話原文只有一個日期才用它，否則不猜。
     """
     # 【異動】工作的文字是「原文 + 標題 + 異動內容」：AI 的日期寫了原文或異動內容裡任何一個日期都算有出處，
-    # 但要換掉它時只能拿異動內容的日期（原文的日期是改之前的）；異動內容沒寫月/日（例如「延後一天」）就不動，
-    # 那是 AI 自己算的，這裡驗不了，改回原文的日期等於把異動吃掉
+    # 但要換掉它時只能拿異動內容的日期（原文的日期是改之前的）；異動內容沒寫月/日（「交貨時間改 16:00」
+    # 「延後一天」）時，沒有出處的日期清掉不寫：小模型常填今天，寫回去單上的日期就變今天了；
+    # 「延後一天」這類位移由 relative_date_shift 用規則算，不靠 AI 算的日期
     _, change = split_change(text)
     source = text if change is None else change
     dates = explicit_dates(source, today)
-    if not dates:
+    if not dates and change is None:
         return
     written = {day for day, _, _ in explicit_dates(text, today)}
     source_days = {day for day, _, _ in dates}
@@ -378,6 +394,9 @@ def fix_dates_from_text(o, text, today, change_dates=True):
         except ValueError:
             ai_day = None
         if ai_day and (ai_day in written or justified_by_words(ai_day, text, today)):
+            continue
+        if not dates:  # 異動內容沒寫月/日：沒有出處的日期不寫（見上）
+            o[key] = ""
             continue
         day = date_near_keyword(words, dates, source)
         if day is None and (key == "pickup_date" or len(source_days) == 1):
@@ -451,6 +470,9 @@ def clean_orders(result, text, role, today=None, change_dates=True):
             fix_dates_from_text(o, text, today, change_dates)
         for k in ("pickup_time", "delivery_time"):
             o[k] = fix_time(o[k], text)
+        if change is not None and change_dates:  # 異動寫明的時刻以它為準；好幾張原單時不替每一筆蓋（同日期）
+            for field, time_text in change_explicit_times(change).items():
+                o[f"{field}_time"] = time_text
         # 客戶、地點要從原文取：AI 改寫的（例如「龜山」少了「山」）換回原文的寫法；原文找不到像的就留著，請人核對。
         # 這一步放在下面「第一行展開客戶名稱」之前：AI 把名稱寫錯字時，先修成原文的樣子，展開才認得出來
         for k, label in FROM_TEXT_FIELDS:

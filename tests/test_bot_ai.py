@@ -230,10 +230,25 @@ def test_asus_change_job_does_not_revert_the_changed_date():
 
 
 def test_change_job_relative_phrase_is_not_reverted():
-    # 「延後一天」沒有寫月/日，AI 算出 12/11：原文的 12/10 不是它該回去的日期
+    # 「延後一天」沒有寫月/日，AI 算出 12/11：不改回原文的 12/10（會把異動吃掉），也不寫 AI 算的，
+    # 清掉由 relative_date_shift 用規則算（AI 算的日期沒出處，跟它亂填今天分不出來）
     text = change_text("客戶：海風貿易 提貨：12/10 09:00 台北市內湖區瑞光路 200 號", "【異動】提貨延後一天")
     o = clean_one(order(customer="海風貿易", pickup_date="2026/12/11"), text)
-    assert o["pickup_date"] == "2026/12/11"
+    assert o["pickup_date"] == ""
+    assert bot_ai.relative_date_shift(text, TODAY) == [("pickup", 1)]
+
+
+def test_change_job_without_a_date_drops_the_date_the_ai_made_up():
+    # 異動只改時間，小模型卻把日期填成今天（原文是 12/6）：沒有出處的日期清掉，單上的日期才不會被改成今天
+    original = "銀河電子 叫車\n12/6 上午 10:00 取貨：桃園市龜山區文化一路 100 號\n交貨：新北市五股區五工路 50 號，下午 3 點前"
+    text = change_text(original, "【異動】交貨時間改下午 4 點")
+    o = clean_one(order(customer="銀河電子", pickup_date="2026/12/03", delivery_date="2026/12/03"), text)
+    assert (o["pickup_date"], o["delivery_date"]) == ("", "")
+    # 照抄原文的日期、或有相對的字撐腰（改明天）的照留
+    o = clean_one(order(customer="銀河電子", pickup_date="2026/12/06"), text)
+    assert o["pickup_date"] == "2026/12/06"
+    o = clean_one(order(customer="銀河電子", pickup_date="2026/12/04"), change_text(original, "【異動】改明天提貨"))
+    assert o["pickup_date"] == "2026/12/04"
 
 
 def test_change_job_date_fallback_comes_from_the_change_part():
@@ -274,6 +289,26 @@ def test_explicit_change_date_next_to_a_field_word_wins_over_the_ai_date():
     o = clean_one(order(customer="海風貿易", pickup_date="2026/12/04", delivery_date="2026/12/05"),
                   change_text(original, "【異動】改 12/8"))
     assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/04", "2026/12/05")
+
+
+def test_explicit_change_time_next_to_a_field_word_wins_over_the_ai_time():
+    """異動寫了「交貨時間改 16:00」，小模型卻照抄原文的「下午 3 點前」：跟日期一樣，同一句裡有欄位關鍵字的時間以它為準。"""
+    original = "銀河電子 叫車\n12/5 上午 10:00 取貨：桃園市龜山區文化一路 100 號\n交貨：新北市五股區五工路 50 號，下午 3 點前"
+    ai = dict(customer="銀河電子", pickup_time="上午 10:00", delivery_time="下午 3 點前")
+    o = clean_one(order(**ai), change_text(original, "【異動】交貨時間改 16:00"))
+    assert (o["pickup_time"], o["delivery_time"]) == ("上午 10:00", "16:00")
+    # 時段＋幾點、「前」也照抄；提貨也一樣；AI 沒讀出時間也填上
+    o = clean_one(order(**ai), change_text(original, "【異動】交貨改下午 4 點前，提貨改 9:30"))
+    assert (o["pickup_time"], o["delivery_time"]) == ("9:30", "下午 4 點前")
+    o = clean_one(order(customer="銀河電子"), change_text(original, "【異動】16:00 交貨"))
+    assert o["delivery_time"] == "16:00"
+    # 那一句沒有欄位關鍵字：不知道是哪一個，不替 AI 決定
+    o = clean_one(order(**ai), change_text(original, "【異動】改 16:00"))
+    assert (o["pickup_time"], o["delivery_time"]) == ("上午 10:00", "下午 3 點前")
+    # 好幾張原單（change_dates=False）：讀單這一步不蓋
+    o = bot_ai.clean_orders({"orders": [order(**ai)]}, change_text(original, "【異動】交貨時間改 16:00"), "專車",
+                            today=TODAY, change_dates=False)["orders"][0]
+    assert o["delivery_time"] == "下午 3 點前"
 
 
 # ---------- 【異動】的相對日期位移（AI 不會算日期，改用規則） ----------

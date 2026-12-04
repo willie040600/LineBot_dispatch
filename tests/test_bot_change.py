@@ -582,6 +582,28 @@ def test_explicit_change_date_back_to_the_original_is_applied(bot_db, monkeypatc
     assert get_order(order["id"])["ship_date"] == "2026-12-10"
 
 
+def test_explicit_change_time_is_applied_when_the_ai_copied_the_old_time(bot_db, monkeypatch):
+    # 小模型讀「交貨時間改 16:00」照抄原文的「15:00前」：異動寫明的時刻照樣套上
+    read = {**ORIGINAL_READ, "delivery_time": "15:00前"}
+    order = bot_order(monkeypatch, ai_result(ai_order(**read)),
+                      text=ORIGINAL_MSG.replace("交貨：測試乙倉", "交貨：測試乙倉 15:00前"), read=read)
+    reply("e-change", "【異動】交貨時間改 16:00")
+    run_jobs()
+    assert get_order(order["id"])["delivery_time"] == "16:00"
+
+
+def test_time_only_change_keeps_the_dates_when_the_ai_wrote_today(bot_db, monkeypatch):
+    # 異動只改時間，小模型把取貨日、交貨日填成今天：單上的日期不能跟著變成今天
+    order = bot_order(monkeypatch, ai_result(ai_order(**{**ORIGINAL_READ, "pickup_date": "2026/12/03",
+                                                          "delivery_date": "2026/12/03", "delivery_time": "16:00"})))
+    with clock.at("2026-12-03T09:00:00"):
+        reply("e-change", "【異動】交貨時間改 16:00")
+        run_jobs()
+    after = get_order(order["id"])
+    assert (after["ship_date"], after["delivery_time"]) == ("2026-12-10", "16:00")
+    assert after["delivery_date"] == order["delivery_date"]
+
+
 def test_relative_shift_still_applies_on_top_of_the_original_read(bot_db, monkeypatch):
     order = bot_order(monkeypatch, ai_result(ai_order(**ORIGINAL_READ)))
     reply("e-change", "【異動】提貨延後一天")

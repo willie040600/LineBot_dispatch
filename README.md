@@ -280,7 +280,7 @@ npx.cmd wrangler tail
 
 說明：
 
-- pytest 目前約 750 個測試，在這台電腦約 2 分半鐘。測試不會讀到這台電腦真正的 `local_settings.env`（`tests/conftest.py` 把 `TAISONG_LOCAL_SETTINGS` 指到不存在的檔案），資料庫都是暫存的。
+- pytest 目前約 810 個測試，在這台電腦約 2 分多鐘。測試不會讀到這台電腦真正的 `local_settings.env`（`tests/conftest.py` 把 `TAISONG_LOCAL_SETTINGS` 指到不存在的檔案），資料庫都是暫存的。
 - **已知會因環境而失敗的測試**：Bonsai 正在 8088 跑的時候，`tests/test_v15.py::test_v15_local_ai_toggle_endpoints_handle_missing_assets_cleanly` 會失敗。原因是 `start_local_bonsai` 偵測到 AI 已經在線，直接回「已在線」，測試預期的是「未安裝模型檔」的錯誤。這不是程式錯誤；要看全部通過，先關掉 Bonsai，或讓測試連不到它（已實測：用下面的指令單跑那一個測試會通過）：
   ```powershell
   $env:BONSAI_API_URL='http://127.0.0.1:9'; .venv\Scripts\python -m pytest -q -p no:cacheprovider tests/test_v15.py::test_v15_local_ai_toggle_endpoints_handle_missing_assets_cleanly

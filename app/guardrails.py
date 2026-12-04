@@ -352,4 +352,13 @@ def _check_dates(order: dict[str, Any], trips: list[dict[str, Any]]) -> list[dic
             f"回程 {tu.fmt_date(min(returns))} 早於去程 {tu.fmt_date(min(outbound))}。",
             "return_date", overridable=False,
         ))
+
+    # 交貨日早於取貨日（例如「提貨延後一天」之後交貨日沒跟著動）：只提醒，不自動改日期
+    pickup, delivery = tu.parse_iso_date(ship_date), tu.parse_iso_date(order.get("delivery_date"))
+    if pickup and delivery and delivery < pickup:
+        found.append(_finding(
+            "DELIVERY_BEFORE_PICKUP", "yellow", "交貨日早於取貨日",
+            f"交貨日 {tu.fmt_date(delivery)} 早於取貨日 {tu.fmt_date(pickup)}，請確認日期。",
+            "delivery_date",
+        ))
     return found

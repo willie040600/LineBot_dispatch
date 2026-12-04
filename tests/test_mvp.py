@@ -738,6 +738,35 @@ def test_p1_09_item_quantity_must_match_its_pallet_text(quantity, unit, pallet_t
     assert ("QTY_TEXT_CONTRADICTION" in codes) is conflict
 
 
+@pytest.mark.parametrize(
+    "ship_date,delivery_date,flagged",
+    [
+        ("2026-12-05", "2026-12-04", True),
+        ("2026-12-05", "2026-12-05", False),
+        ("2026-12-05", "2026-12-06", False),
+        ("2026-12-05", "", False),
+        ("", "2026-12-04", False),
+        ("2026-12-05", "12/4", False),  # 格式壞掉的由 _check_date_fields 管
+    ],
+)
+def test_delivery_date_before_pickup_date_is_a_yellow_warning(ship_date, delivery_date, flagged):
+    """final review Minor 11：交貨日早於取貨日（例如「提貨延後一天」之後）要有黃燈；只提醒，不自動改日期。"""
+    findings = guardrails.run({**CLEAN_ORDER, "ship_date": ship_date, "delivery_date": delivery_date})
+    found = [f for f in findings if f["code"] == "DELIVERY_BEFORE_PICKUP"]
+    assert bool(found) is flagged
+    if flagged:
+        assert found[0]["level"] == "yellow" and found[0]["field"] == "delivery_date"
+
+
+def test_delivery_date_before_pickup_date_shows_on_the_saved_order(client: TestClient):
+    order = _create(client, ship_date="2026-12-05", delivery_date="2026-12-04")
+    assert "DELIVERY_BEFORE_PICKUP" in _codes(order)
+    assert order["ship_date"] == "2026-12-05" and order["delivery_date"] == "2026-12-04"  # 不自動改
+    fixed = client.patch(f"/api/orders/{order['id']}",
+                         json={"delivery_date": "2026-12-06", "version": order["version"]}).json()
+    assert "DELIVERY_BEFORE_PICKUP" not in _codes(fixed)
+
+
 # ---------------------------------------------------------------- P1 #10 LINE 重量
 def test_p1_10_line_text_never_presents_partial_weight_as_total(client: TestClient):
     partial = [{"name": "A", "weight_kg": 300}, {"name": "B"}]

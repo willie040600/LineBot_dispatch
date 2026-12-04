@@ -8,6 +8,8 @@
 `tick(now)` 的規則：
 * 今天還沒跑過（看 `scheduler_runs`），而且 `時間 ≤ now < 時間 + 10 分鐘` → 執行並記錄。
 * 時間已經過了 10 分鐘還沒跑 → 只記錄、不執行：錯過的**不補發**（電腦關機的時候，不能開機才收到昨晚的提醒）。
+  例外是 `CATCH_UP_JOBS`（自動結案、清理）：它們不發任何訊息、重跑也安全，今天還沒跑而且時間已過，
+  就在開機後第一次檢查時補跑（不套 10 分鐘的視窗）。筆電夜裡睡眠，03:00 的工作才不會永遠不跑。
 * 工作丟例外 → 寫 log，仍然記成今天已跑（壞掉的工作不會每 30 秒重試一次）。
 * 只在平日的工作（`weekdays_only`）和只在週日的清理，遇到不該跑的日子也記成「處理過了」，不會晚一點又跑起來。
 工作各自在自己的 try 裡；要發的訊息等這一輪的工作都做完（交易都結束了）才一起交給 `line_send.deliver`。
@@ -54,6 +56,8 @@ JOBS: list[tuple[str, str, bool, Job]] = [
 ]
 # 只在某一天跑的工作：名稱 → weekday()（週日 = 6）。其他日子照樣記成處理過了。
 WEEKLY_JOBS = {"cleanup": SUNDAY}
+# 錯過了也要補跑的工作（同一天之內）：不發訊息、重跑也安全。提醒類的工作一律不補發（spec 5.11）。
+CATCH_UP_JOBS = {"auto_close", "cleanup"}
 
 
 # ---------------------------------------------------------------- 一次檢查
@@ -68,8 +72,10 @@ def tick(now: datetime) -> list[str]:
             if now < due or not _claim(name, today):
                 continue
             if now >= due + WINDOW:
-                logger.info("排程工作 %s 已經錯過（%s 的時間是 %s），不補發", name, today, due.strftime("%H:%M"))
-                continue
+                if name not in CATCH_UP_JOBS:
+                    logger.info("排程工作 %s 已經錯過（%s 的時間是 %s），不補發", name, today, due.strftime("%H:%M"))
+                    continue
+                logger.info("排程工作 %s 錯過了 %s 的時間，現在補跑", name, due.strftime("%H:%M"))
             if _skipped_today(name, weekdays_only, today):
                 continue
             ran.append(name)

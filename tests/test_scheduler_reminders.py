@@ -23,6 +23,19 @@ SAT = date(2026, 12, 5)
 SUN = date(2026, 12, 6)
 MON = date(2026, 12, 7)
 AUTO_CLOSE_ACTOR = "自動結案（日期已過）"
+CATCH_UP_JOBS = frozenset(scheduler.CATCH_UP_JOBS)
+
+
+@pytest.fixture(autouse=True)
+def _no_catch_up(monkeypatch):
+    """大部分 tick 測試只看某一個工作在它的時間跑不跑：關掉「錯過補跑」，免得 03:00 的自動結案在之後的時間點補跑混進結果。
+    測補跑的測試用 `catch_up` fixture 打開。"""
+    monkeypatch.setattr(scheduler, "CATCH_UP_JOBS", set())
+
+
+@pytest.fixture()
+def catch_up(monkeypatch):
+    monkeypatch.setattr(scheduler, "CATCH_UP_JOBS", set(CATCH_UP_JOBS))
 
 
 def at(day: date, hour: int, minute: int, second: int = 0) -> datetime:
@@ -118,14 +131,46 @@ def test_job_runs_again_the_next_day(isolated_db):
     assert runs()["remind_today"] == iso(THU)
 
 
-def test_missed_job_not_backfilled(isolated_db):
+def test_missed_job_not_backfilled(isolated_db, catch_up):
     make_order(ship_date=iso(WED))  # 有一張昨天沒派的單：如果跑了就會發出提醒
 
-    assert scheduler.tick(at(THU, 9, 0)) == []  # 7:30 的提醒已經錯過 90 分鐘
+    assert "remind_today" not in scheduler.tick(at(THU, 9, 0))  # 7:30 的提醒已經錯過 90 分鐘
 
     assert runs()["remind_today"] == iso(THU)  # 只記錄，不執行
     assert outbox() == []
     assert scheduler.tick(at(THU, 9, 5)) == []
+
+
+def test_auto_close_catches_up_after_the_computer_was_asleep_at_0300(isolated_db, catch_up):
+    """final review Important 5：筆電夜裡睡眠，03:00 的自動結案錯過了；開機後第一次檢查就補跑（它不發訊息，可以晚做）。"""
+    order = make_order(ship_date=iso(WED))
+    dispatch_to(order["id"])
+
+    assert scheduler.tick(at(THU, 9, 0)) == ["auto_close"]
+
+    assert get_order(order["id"])["status"] == "completed"
+    assert runs()["auto_close"] == iso(THU)
+    assert scheduler.tick(at(THU, 9, 5)) == []  # 今天補跑過了，不重跑
+
+
+def test_cleanup_catches_up_later_on_sunday(isolated_db, catch_up):
+    add_old_outbox_row()
+    with db.transaction() as conn:  # 自動結案今天已經跑過，只看清理
+        conn.execute("INSERT INTO scheduler_runs (name, last_run_date) VALUES ('auto_close', ?)", (iso(SUN),))
+
+    assert scheduler.tick(at(SUN, 14, 0)) == ["cleanup"]  # 週日 03:10 電腦沒開，下午開機才補跑
+
+    assert outbox() == []
+    assert scheduler.tick(at(SUN, 14, 1)) == []
+
+
+def test_catch_up_never_applies_to_reminders(isolated_db, catch_up):
+    make_order(ship_date=iso(WED))  # 有沒派的單：提醒要是跑了就會發出去
+    ran = scheduler.tick(at(THU, 23, 0))  # 一整天都沒開機，晚上 11 點才開
+
+    assert set(ran) == {"auto_close"}  # 只有自動結案補跑；清理週四不跑
+    assert outbox() == []
+    assert {"remind_today", "snapshot", "check_asus", "remind_upcoming", "daily_summary"} <= set(runs())
 
 
 @pytest.mark.parametrize("hour, minute, second, expected", [
@@ -302,6 +347,10 @@ def test_delivery_failure_does_not_break_tick(isolated_db, monkeypatch, caplog):
 
     assert "LINE 當機" in caplog.text
     assert runs()["remind_today"] == iso(THU)
+
+
+def test_only_auto_close_and_cleanup_catch_up():
+    assert CATCH_UP_JOBS == {"auto_close", "cleanup"}  # 提醒類的工作錯過不補發（spec 5.11）
 
 
 def test_jobs_table_matches_the_spec(isolated_db):

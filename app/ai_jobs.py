@@ -13,11 +13,15 @@
   `finish_in(conn, job["id"], note)`。`finish_in` 回 False 代表工作已被別條路徑結案，這時什麼都不要套用，直接回 `[]`。
 * 要發的 LINE 訊息用回傳值交給 runner，**不要自己呼叫 `line_send.deliver`**：runner 會在處理程式回來、
   交易也已經提交之後才送（`deliver` 自己會開寫入交易，放在交易裡面會鎖死 10 秒）。
-* AI 暫時用不了丟 `ai_draft.AiUnavailable`（工作放回 pending、不算失敗、等 30 秒再試）；
+* AI 暫時用不了丟 `ai_draft.AiUnavailable`（工作放回 pending、不算失敗、等 30 秒再試）。
+  例外：同一筆工作上次丟過 AiUnavailable，這次呼叫前先看 `/health`；`/health` 正常、呼叫後卻又連不上或 5xx
+  （這一則讓 llama-server 回 500 或崩潰），累計 `CRASH_LIMIT` 次就改算一次失敗，免得它永遠卡在佇列最前面；
   AI 的輸出不能用丟 `ai_draft.AiBadOutput`；其他例外也都算一次失敗。失敗滿 3 次變 error。
   處理程式在交易提交之前丟出的例外會連同交易一起復原，所以重試是安全的。
 * 處理程式正常回來、但工作還是 running（忘了 `finish_in`，或這筆沒有事要做），runner 會用空備註把它標成 done，
   所以工作不會一直卡在 running。
+* running 超過 `STALE_RUNNING_AFTER`（`release`／`mark_failed` 自己寫入失敗時會這樣）：佇列沒有 pending 時
+  `claim_next` 把它放回 pending，不必等重開程式。
 * 工作的 `type` 沒有註冊處理程式，算一次失敗（「沒有對應的處理程式：<type>」）。
 * 失敗滿 3 次變 error 時，若這種工作登記了 `ON_ERROR[type]`，在標成 error 的同一個交易裡呼叫它做善後
   （例如把等著這筆工作的 LINE 事件放進收件匣），它回傳的訊息一樣由 runner 在提交後送。
@@ -30,6 +34,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from datetime import timedelta
 from typing import Callable
 
 from . import ai_draft, clock, db, line_send
@@ -43,6 +48,8 @@ ERROR_MAX_LENGTH = 500
 IDLE_POLL_SECONDS = 2.0
 UNAVAILABLE_BACKOFF_SECONDS = 30.0
 STOP_JOIN_SECONDS = 5.0
+CRASH_LIMIT = 5  # /health 正常、呼叫後卻 AiUnavailable 累計幾次算一次失敗
+STALE_RUNNING_AFTER = timedelta(minutes=15)
 
 Handler = Callable[[dict], list[line_send.Outgoing]]
 HANDLERS: dict[str, Handler] = {}
@@ -77,9 +84,22 @@ def enqueue(
 
 
 def claim_next() -> dict | None:
-    """把最舊的 pending 改成 running 並回傳；沒有就回 None。挑選與改狀態在同一個寫入交易裡，不會被兩邊同時領走。"""
+    """把最舊的 pending 改成 running 並回傳；沒有就回 None。挑選與改狀態在同一個寫入交易裡，不會被兩邊同時領走。
+
+    沒有 pending 時，順便把 running 超過 `STALE_RUNNING_AFTER` 的工作放回 pending（不算失敗）再挑一次。"""
+    pick = "SELECT id FROM ai_jobs WHERE status = 'pending' ORDER BY id LIMIT 1"
     with db.transaction() as conn:
-        job = db.one(conn, "SELECT id FROM ai_jobs WHERE status = 'pending' ORDER BY id LIMIT 1")
+        job = db.one(conn, pick)
+        if job is None:
+            stale = (clock.now() - STALE_RUNNING_AFTER).isoformat(timespec="seconds")
+            cursor = conn.execute(
+                "UPDATE ai_jobs SET status = 'pending', started_at = NULL "
+                "WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ?",
+                (stale,),
+            )
+            if cursor.rowcount:
+                logger.warning("%s 筆 AI 工作卡在 running 超過 %s，放回佇列", cursor.rowcount, STALE_RUNNING_AFTER)
+            job = db.one(conn, pick)
         if job is None:
             return None
         db.update(conn, "ai_jobs", job["id"], {"status": "running", "started_at": clock.now_iso()})
@@ -189,6 +209,8 @@ class AiJobRunner:
         self.idle_seconds = idle_seconds
         self.backoff_seconds = backoff_seconds
         self.ai_offline = False  # 最近一次 run_once 是否因為 AI 暫時不能用而放棄；執行緒迴圈靠它決定要退避
+        # 上次丟過 AiUnavailable 的工作 → 「呼叫前 /health 正常、呼叫後又 AiUnavailable」累計幾次（只在這條執行緒用）
+        self._suspect: dict[int, int] = {}
         self._thread: threading.Thread | None = None
         self._stop: threading.Event | None = None
         self._lock = threading.Lock()
@@ -204,21 +226,34 @@ class AiJobRunner:
         if handler is None:
             self._deliver(job["id"], mark_failed(job["id"], f"沒有對應的處理程式：{job['type']}"))
             return True
+        # 上次丟過 AiUnavailable：先看 /health。不正常（AI 真的沒開、模型載入中）這次的 AiUnavailable 就不累計。
+        healthy_before = job["id"] in self._suspect and bool(ai_draft.bonsai_health().get("online"))
         try:
             outgoing = handler(job)
         except ai_draft.AiUnavailable as exc:
+            crashes = self._suspect.get(job["id"], 0) + (1 if healthy_before else 0)
+            if crashes >= CRASH_LIMIT:
+                self._suspect.pop(job["id"], None)
+                logger.warning("工作 #%s：/health 正常但呼叫後連續 %s 次 AI 不能用，算一次失敗", job["id"], crashes)
+                self._deliver(job["id"], mark_failed(
+                    job["id"], f"本機 AI 連續 {crashes} 次處理這則就出錯（/health 正常）：{_describe(exc)}"))
+                return True
+            self._suspect[job["id"]] = crashes
             logger.info("本機 AI 暫時不能用，工作 #%s 放回佇列：%s", job["id"], exc)
             release(job["id"])
             self.ai_offline = True
             return False
         except ai_draft.AiBadOutput as exc:
+            self._suspect.pop(job["id"], None)
             logger.warning("工作 #%s（%s）的 AI 輸出不能用：%s", job["id"], job["type"], exc)
             self._deliver(job["id"], mark_failed(job["id"], _describe(exc)))
             return True
         except Exception as exc:  # 處理程式的任何問題都不能讓執行緒死掉
+            self._suspect.pop(job["id"], None)
             logger.exception("工作 #%s（%s）處理失敗", job["id"], job["type"])
             self._deliver(job["id"], mark_failed(job["id"], _describe(exc)))
             return True
+        self._suspect.pop(job["id"], None)
         self._finish_if_still_running(job["id"])
         self._deliver(job["id"], outgoing)
         return True

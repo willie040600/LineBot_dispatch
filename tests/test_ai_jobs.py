@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -347,6 +348,49 @@ def test_ai_offline_does_not_burn_attempts(isolated_db):
     ai_jobs.HANDLERS["order"] = _finishing_handler()
     assert runner.run_once() is True and runner.ai_offline is False
     assert _row(job_id)["status"] == "done"
+
+
+def test_job_that_keeps_crashing_a_healthy_ai_counts_as_a_failure(isolated_db, monkeypatch):
+    """final review Minor 4：AI 呼叫前 /health 正常，呼叫後卻連不上或 5xx（這一則讓 llama-server 崩潰），
+    連續 5 次就算一次失敗，不能永遠放回 pending、卡住整條佇列。"""
+    monkeypatch.setattr(ai_draft, "bonsai_health", lambda *a, **k: {"online": True})
+    handler = _raising_handler(ai_draft.AiUnavailable("本機 AI 暫時不能用（HTTP 500）"))
+    ai_jobs.HANDLERS["order"] = handler
+    job_id = _enqueue()
+    runner = ai_jobs.AiJobRunner()
+
+    for _ in range(ai_jobs.CRASH_LIMIT):  # 第一次還不知道呼叫前正常不正常；之後 4 次呼叫前都正常
+        assert runner.run_once() is False and runner.ai_offline is True
+        assert _row(job_id)["attempts"] == 0
+
+    assert runner.run_once() is True  # 第 5 次「呼叫前正常、呼叫後出錯」：算一次失敗
+    row = _row(job_id)
+    assert (row["status"], row["attempts"]) == ("pending", 1) and "HTTP 500" in row["error"]
+    assert runner.ai_offline is False
+
+
+def test_ai_that_was_already_down_never_burns_attempts(isolated_db, monkeypatch):
+    handler = _raising_handler(ai_draft.AiUnavailable("連不上"))
+    ai_jobs.HANDLERS["order"] = handler
+    job_id = _enqueue()
+    runner = ai_jobs.AiJobRunner()
+    for _ in range(ai_jobs.CRASH_LIMIT * 3):  # /health 一直是離線（autouse fixture）：AI 沒開，不算失敗
+        assert runner.run_once() is False
+    assert _row(job_id)["attempts"] == 0
+
+
+def test_stale_running_job_is_put_back_when_the_queue_is_idle(isolated_db):
+    """final review Minor 5：release／mark_failed 自己寫入失敗時工作會卡在 running；閒置時超過 15 分鐘的放回 pending。"""
+    old = (clock.now() - ai_jobs.STALE_RUNNING_AFTER - timedelta(seconds=1)).isoformat(timespec="seconds")
+    recent = clock.now_iso()
+    stuck, busy = _enqueue("evt-stuck"), _enqueue("evt-busy")
+    _force(stuck, status="running", started_at=old, attempts=1)
+    _force(busy, status="running", started_at=recent)
+
+    job = ai_jobs.claim_next()  # 佇列裡沒有 pending：順便把卡住的放回來，然後領走它
+
+    assert job is not None and job["id"] == stuck and job["attempts"] == 1
+    assert _row(busy)["status"] == "running"  # 剛開始跑的不動
 
 
 def test_bad_output_errors_after_three(isolated_db):

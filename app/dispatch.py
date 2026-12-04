@@ -327,6 +327,8 @@ def auto_close_past(today: date) -> int:
     （`handoff_pending_cancel_ack`）的車次、母單還有異動沒標記通知（`notify_pending`）的，都不結，
     留在看板上等人處理（不寫稽核紀錄，下次排程還會再看一次）；否則已結案的單之後再也清不掉交接標記。
     母單還有別的車次沒完成（例如回程是未來的日期）時，只結這幾趟，母單照車次狀態同步。
+    車次早就全部完成（司機回報結束、看板標完成）、母單卻停在進行中的，日期都過了也一併結案（`_finished_past_orders`），
+    回傳值不算它們（沒有車次被改）。
     一個交易做完：中途失敗全部復原。操作者記「自動結案（日期已過）」；跟機器人一樣不比對版本號，母單版本 +1。
     """
     live = ", ".join("?" for _ in service.LIVE_TRIP_STATUSES)
@@ -352,7 +354,26 @@ def auto_close_past(today: date) -> int:
                      order_id=trip["order_id"], trip_id=trip["id"])
         for order_id, no_check in unverified.items():
             _close_order_if_done(conn, order_id, no_check, now)
+        # 車次早就完成（司機回報結束、看板標完成），母單卻停在進行中的：上面只挑還沒完成的車次，輪不到它們
+        for order in _finished_past_orders(conn, today):
+            _close_order_if_done(conn, order["id"], not order["verified"], now)
     return len(trips)
+
+
+def _finished_past_orders(conn: sqlite3.Connection, today: date) -> list[dict[str, Any]]:
+    """沒結案、沒取消，車次全部完成、每一趟都有日期而且都在今天以前的母單（換車交接還沒完成、異動還沒標記通知的不算，
+    規矩同上面挑車次）。日期以車次的 `trip_date` 為準：回程還沒到的不結。"""
+    closed = ", ".join("?" for _ in service.CLOSED_STATUSES)
+    return db.rows(
+        conn,
+        f"SELECT o.id, o.verified FROM orders o WHERE o.status NOT IN ({closed}) AND o.notify_pending = 0 "
+        "AND EXISTS (SELECT 1 FROM trips t WHERE t.order_id = o.id) "
+        "AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.order_id = o.id AND (t.status != 'completed' "
+        f"OR t.handoff_status = 'handoff_pending_cancel_ack' OR t.trip_date IS NULL "
+        f"OR NOT t.trip_date GLOB '{unassigned._ISO_DATE_GLOB}' OR t.trip_date >= ?)) "
+        "ORDER BY o.id",
+        (*service.CLOSED_STATUSES, today.isoformat()),
+    )
 
 
 def _close_order_if_done(conn: sqlite3.Connection, order_id: int, unverified: bool, now: str) -> None:

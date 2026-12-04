@@ -710,23 +710,73 @@ def test_auto_close_does_not_need_verification_but_notes_it(isolated_db):
     assert trip_log["actor"] == order_log["actor"] == AUTO_CLOSE_ACTOR
 
 
-@pytest.mark.parametrize("status, driver, closed", [
-    ("dispatched", "測試阿明", True),
-    ("acked", "測試阿明", True),
-    ("in_transit", "測試阿明", True),
-    ("pending", "測試阿明", False),  # 還沒派出的不算
-    ("completed", "測試阿明", False),  # 已經完成的不重複處理
-    ("dispatched", "", False),  # 沒有司機
-    ("dispatched", "   ", False),
+@pytest.mark.parametrize("status, driver, closed, order_closed", [
+    ("dispatched", "測試阿明", True, True),
+    ("acked", "測試阿明", True, True),
+    ("in_transit", "測試阿明", True, True),
+    ("pending", "測試阿明", False, False),  # 還沒派出的不算
+    ("completed", "測試阿明", False, True),  # 已經完成的車次不重複處理，但母單照樣結案（Important 4）
+    ("dispatched", "", False, False),  # 沒有司機
+    ("dispatched", "   ", False, False),
 ])
-def test_auto_close_trip_status_and_driver_rules(isolated_db, status, driver, closed):
+def test_auto_close_trip_status_and_driver_rules(isolated_db, status, driver, closed, order_closed):
     order = make_order(ship_date=iso(WED))
     add_trip(order["id"], trip_date=iso(WED), status=status, driver=driver)
 
     assert dispatch.auto_close_past(THU) == (1 if closed else 0)
 
-    assert (get_order(order["id"])["status"] == "completed") is closed
+    assert (get_order(order["id"])["status"] == "completed") is order_closed
     assert bool(audits(order["id"], "auto_close")) is closed
+
+
+def finish_by_driver(order_id: int, driver: str = "測試阿明") -> None:
+    """司機在 LINE 回「測試客戶甲 結束」：車次 completed，母單停在 in_progress（看板規則：要人按結案）。"""
+    with db.transaction() as conn:
+        result = dispatch.driver_done(conn, driver, "測試客戶甲 結束", clock.now_iso(), WED)
+    assert result["completed"]
+
+
+def test_auto_close_closes_an_order_whose_trips_the_driver_already_finished(isolated_db):
+    """final review Important 4（探測重現）：司機回報結束後母單是 in_progress，以前 03:00 永遠輪不到它。"""
+    order = make_order(ship_date=iso(WED))  # 沒核對
+    dispatch_to(order["id"])
+    finish_by_driver(order["id"])
+    assert get_order(order["id"])["status"] == "in_progress"
+
+    assert dispatch.auto_close_past(THU) == 0  # 沒有車次要結（都完成了）
+
+    after = get_order(order["id"])
+    assert after["status"] == "completed"
+    [log] = audits(order["id"], "order_completed")
+    assert log["actor"] == AUTO_CLOSE_ACTOR and "未核對即結案" in log["detail"]
+    assert audits(order["id"], "auto_close") == []
+    version = after["version"]
+    dispatch.auto_close_past(THU)  # 再跑一次不會重複結案
+    assert get_order(order["id"])["version"] == version
+
+
+def test_auto_close_finished_order_waits_for_notify_handoff_and_future_trips(isolated_db):
+    notify = make_order(ship_date=iso(WED))  # 異動還沒標記通知
+    dispatch_to(notify["id"])
+    finish_by_driver(notify["id"])
+    with db.transaction() as conn:
+        db.update(conn, "orders", notify["id"], {"notify_pending": 1})
+    handoff = make_order(ship_date=iso(WED))  # 換車交接還沒完成
+    add_trip(handoff["id"], trip_date=iso(WED), status="completed")
+    with db.transaction() as conn:
+        conn.execute("UPDATE trips SET handoff_status = 'handoff_pending_cancel_ack' WHERE order_id = ?",
+                     (handoff["id"],))
+    later = make_order(ship_date=iso(WED))  # 回程的日期還沒到（雖然已經標完成）
+    add_trip(later["id"], trip_date=iso(WED), status="completed")
+    add_trip(later["id"], trip_date=iso(THU), status="completed", leg_type="return")
+    undated = make_order(ship_date=iso(WED))  # 車次沒有日期
+    add_trip(undated["id"], trip_date=None, status="completed")
+    befores = {o["id"]: get_order(o["id"]) for o in (notify, handoff, later, undated)}
+
+    dispatch.auto_close_past(THU)
+
+    for order_id, before in befores.items():
+        assert get_order(order_id) == before
 
 
 @pytest.mark.parametrize("trip_date", [iso(THU), iso(FRI), None, "", "12/02", "昨天"])

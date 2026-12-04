@@ -111,10 +111,12 @@ CHANGE_HEADER = "\n\n【異動內容，以這裡為準】\n"
 # 對象（提貨…）不一定緊貼在動詞前面：同一句（不跨 ，,。；;、 換行）裡，動詞前 SHIFT_KEYWORD_REACH 個字內找，
 # 找得到幾個取離動詞最近的；一個都沒有就是兩個日期都動。
 SHIFT_VERB = re.compile(r"(延後|往後|順延|延到後|提前|提早|往前|延)\s*(\d+|[一二兩三四五六七八九十])\s*(?:天|日)")
-SHIFT_TARGETS = {"提貨": "pickup", "取貨": "pickup", "出車": "pickup", "裝貨": "pickup",
+SHIFT_TARGETS = {"提貨": "pickup", "取貨": "pickup", "出車": "pickup", "裝貨": "pickup", "出貨": "pickup",
                  "交貨": "delivery", "送貨": "delivery", "到貨": "delivery", "配送": "delivery"}
 SHIFT_KEYWORD = re.compile("|".join(SHIFT_TARGETS))
 SHIFT_KEYWORD_REACH = 8
+# 動詞前面沒有關鍵字時，「N 天」後面（只隔空白）緊接著關鍵字也算：「延後一天出貨」「提前兩天交貨」
+SHIFT_KEYWORD_AFTER = re.compile(rf"\s*({SHIFT_KEYWORD.pattern})")
 SHIFT_CLAUSE_BREAK = re.compile(r"[，,。；;、\n]")
 # 沒有關鍵字的位移（「延後一天」）：「N 天」後面到這一句結束只能是空白、語氣字（了喔哦吧啦）、!！~，才算「全部延後」；
 # 後面還接了別的事（「請提前一天通知司機」「提前一天出發」）是別的意思。有關鍵字的句子不看後面
@@ -147,6 +149,8 @@ def _cut_ok(line, p, *, start):
     不能把連續的中文（或連續的英數）從中間切開，除非剛好切在欄位標籤旁邊（取貨、交貨、客戶…）。"""
     if p <= 0 or p >= len(line):
         return True
+    if not start and line[p - 1] == "之":  # 地址的「3 號之1」：不能停在「之」，後面的號碼會不見
+        return False
     before, after = _kind(line[p - 1]), _kind(line[p])
     if not before or before != after:
         return True
@@ -262,6 +266,30 @@ def _nearest_keyword(clause, start, end, *, before_only):
     return best
 
 
+def change_explicit_dates(change, today):
+    """異動內容裡寫明的「月/日」各屬於哪個欄位 → ({"pickup"／"delivery": 日期}, 有沒有不知道屬於哪個欄位的日期)。
+
+    一句一句看（`_shift_clauses`），日期屬於同一句裡離它最近的欄位關鍵字（`_nearest_keyword`，前後都算）；
+    同一個欄位寫了好幾次取最後一個。貨量的「1/2 板」不算日期。位移（`relative_date_shift`）和
+    【異動】的日期以異動內容為準（`fix_dates_from_text`）共用這一套判斷。
+    """
+    written, unknown = {}, False
+    for clause in _shift_clauses(change):
+        for day, start, end in explicit_dates(clause, today, skip_slash_quantity=True):
+            field = _nearest_keyword(clause, start, end, before_only=False)
+            if field is None:
+                unknown = True
+            else:
+                written[field] = day
+    return written, unknown
+
+
+def has_shift_verb(text):
+    """【異動】內容裡有沒有「延後／提前 N 天」這類位移的字（不管套不套得上）；不是異動工作回 False。"""
+    _, change = split_change(text)
+    return change is not None and SHIFT_VERB.search(change) is not None
+
+
 def relative_date_shift(text, today):
     """【異動】內容裡的相對日期位移（「提貨延後一天」「交貨要延後兩天」「延一天」）→ [(對象, 天數)]，沒有就回空 list。
 
@@ -280,13 +308,10 @@ def relative_date_shift(text, today):
     if change is None:
         return []
     clauses = _shift_clauses(change)
-    blocked = set()  # 有明確日期的欄位
-    for clause in clauses:
-        for _, start, end in explicit_dates(clause, today, skip_slash_quantity=True):
-            field = _nearest_keyword(clause, start, end, before_only=False)
-            if field is None:
-                return []  # 明確日期不知道屬於哪個欄位：保守起見所有位移都不套
-            blocked.add(field)
+    written, unknown = change_explicit_dates(change, today)
+    if unknown:
+        return []  # 明確日期不知道屬於哪個欄位：保守起見所有位移都不套
+    blocked = set(written)  # 有明確日期的欄位
     shifts = []
     for clause in clauses:
         for m in SHIFT_VERB.finditer(clause):
@@ -294,6 +319,8 @@ def relative_date_shift(text, today):
             if not days:
                 continue
             target = _nearest_keyword(clause, m.start(), m.start(), before_only=True)
+            if target is None and (after := SHIFT_KEYWORD_AFTER.match(clause, m.end())):
+                target = SHIFT_TARGETS[after.group(1)]
             if target is None and not SHIFT_CLOSING.fullmatch(clause[m.end():]):
                 continue  # 沒有關鍵字、後面又接了別的事（請提前一天通知司機、提前一天出發）：不是日期位移
             fields = [target] if target else ["pickup", "delivery"]
@@ -357,6 +384,13 @@ def fix_dates_from_text(o, text, today):
             day = dates[0][0]
         if day:
             o[key] = f"{day:%Y/%m/%d}"
+    if change is not None:
+        # 異動內容同一句裡有欄位關鍵字的明確日期（「交貨改 12/8」），那個欄位以它為準：AI 照抄原文的舊日期
+        # 也「有出處」，上面擋不下來；AI 沒填也補上。不知道屬於哪個欄位的日期不替 AI 決定
+        written, _ = change_explicit_dates(change, today)
+        for field, key in (("pickup", "pickup_date"), ("delivery", "delivery_date")):
+            if field in written:
+                o[key] = f"{written[field]:%Y/%m/%d}"
 
 
 def looks_like_date(value):
@@ -423,7 +457,7 @@ def clean_orders(result, text, role, today=None):
         o["urgent"] = bool(URGENT_WORDS.search(text))  # 急單只看原文有沒有這些字，不讓 AI 猜
         first = next((l.strip() for l in text.splitlines() if l.strip()), "")
         if o["customer"] and first.startswith(o["customer"]) and "：" not in first and ":" not in first:
-            o["customer"] = first  # 例如「KWE_悅廷和_北市」被 AI 省略成「KWE_悅廷和」
+            o["customer"] = first  # 例如「KWE_範例貿易_北市」被 AI 省略成「KWE_範例貿易」
         picked = next((w for w in ALREADY_PICKED if w in text), None)
         if picked:  # 貨已在碼頭：AI 常把配送時間填進取貨，搬回交貨；取貨日 = 配送日，提醒才排得到
             if not o["delivery_date"]:
@@ -467,7 +501,7 @@ def order_tokens(o):
 
 
 def wrong_region(o, block_text):
-    # 客戶是「名稱_地區」（例如 KWE_悅廷和_北市），訊息卻寫「悅廷和彰化」：地區不同，不是這張單
+    # 客戶是「名稱_地區」（例如 KWE_範例貿易_北市），訊息卻寫「範例貿易彰化」：地區不同，不是這張單
     parts = o.get("customer", "").split("_")
     if len(parts) < 2 or not REGION.match(parts[-1]):
         return False
@@ -481,7 +515,7 @@ def wrong_region(o, block_text):
 
 def candidates(block_text, orders, limit=8):
     # 客戶或地點有對上才算候選；只有時間一樣不算（10:00 這種時間太多單都有），時間只拿來排順序
-    # 回傳（候選單, 確定的單號）：訊息裡出現某張單「獨有」的三個字以上名稱（例如「依視路」），直接算配到
+    # 回傳（候選單, 確定的單號）：訊息裡出現某張單「獨有」的三個字以上名稱（例如「晨光鏡業」），直接算配到
     tokens = {o["id"]: order_tokens(o) for o in orders}
     owners = {}
     for oid, (strong, _) in tokens.items():

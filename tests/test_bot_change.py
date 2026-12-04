@@ -852,6 +852,45 @@ def test_a_request_to_notify_a_day_earlier_does_not_move_the_dates(bot_db, monke
     assert after["ship_date"] == "2026-12-04" and after["delivery_date"] == "2026-12-08"
 
 
+def test_shift_written_as_delay_one_day_shipping_moves_the_pickup_date(bot_db, monkeypatch):
+    """final review Minor 9：「延後一天出貨」以前完全不套位移，群組卻收到「更新中」。"""
+    fake_ai(monkeypatch, [live_read()])
+    order = live_order()
+
+    reply("e-change", "【異動】延後一天出貨")
+    run_jobs()
+
+    assert get_order(order["id"])["ship_date"] == "2026-12-05"
+    assert bot_apply.SHIFT_UNAPPLIED not in jobs()[0]["result_note"]
+
+
+def test_shift_word_that_moved_no_date_is_noted_and_notified(bot_db, monkeypatch):
+    """有「延後／提前 N 天」的字卻沒有套到任何日期：結果備註寫明，並通知提醒對象核對（不能悄悄沒做事）。"""
+    fake_ai(monkeypatch, [live_read()])
+    order = live_order(delivery_date="2026-12-08")
+
+    reply("e-change", "【異動】請提前一天通知司機")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-04" and after["delivery_date"] == "2026-12-08"
+    assert bot_apply.SHIFT_UNAPPLIED in jobs()[0]["result_note"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert "延後/提前" in push["text"] and order["order_no"] in push["text"]
+
+
+def test_shift_word_with_nothing_read_and_nothing_moved_is_still_notified(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result()])  # AI 什麼都沒讀出來、位移也套不上（後面接了別的事）
+    order = live_order()
+
+    reply("e-change", "【異動】提前一天出發")
+    run_jobs()
+
+    assert get_order(order["id"])["ship_date"] == "2026-12-04"
+    assert bot_apply.SHIFT_UNAPPLIED in jobs()[0]["result_note"]
+    assert [m for m in outbox() if m["kind"] == "push" and "延後/提前" in m["text"]]
+
+
 def test_relative_shift_is_plain_calendar_days_not_workdays(bot_db, monkeypatch):
     # 12/4 是週五：延後一天是週六 12/5，不是下個工作日
     fake_ai(monkeypatch, [live_read()])

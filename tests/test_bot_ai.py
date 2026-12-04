@@ -232,8 +232,29 @@ def test_change_job_date_fallback_comes_from_the_change_part():
     o = clean_one(order(customer="海風貿易", pickup_date="2026/12/03"), change_text(original, "【異動】提貨改 12/12"))
     assert o["pickup_date"] == "2026/12/12"
     # 沒被異動的欄位，AI 照原文回原來的日期：不動
-    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/10"), change_text(original, "【異動】提貨改 12/12"))
+    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/10", delivery_date="2026/12/10"),
+                  change_text(original, "【異動】交貨改 12/12"))
     assert o["pickup_date"] == "2026/12/10"
+
+
+def test_explicit_change_date_next_to_a_field_word_wins_over_the_ai_date():
+    """final review Minor 12：異動寫了「交貨改 12/8」，AI 卻照抄原文的 12/5（在原文裡，以前算有出處）：
+    異動內容同一句裡有欄位關鍵字的明確日期，那個欄位以它為準。"""
+    original = "客戶：海風貿易 提貨：12/4 09:00 台北市內湖區瑞光路 200 號 交貨：12/5 基隆港東岸碼頭"
+    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/04", delivery_date="2026/12/05"),
+                  change_text(original, "【異動】交貨改 12/8"))
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/04", "2026/12/08")
+    # 提貨也一樣；日期在關鍵字前面也算；同一個欄位寫了兩次取最後一個
+    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/04", delivery_date="2026/12/05"),
+                  change_text(original, "【異動】12/6 提貨，交貨改 12/7，交貨再改 12/9"))
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/06", "2026/12/09")
+    # AI 沒讀出日期，異動寫明了：照樣填上
+    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/04"), change_text(original, "【異動】交貨改 12/8"))
+    assert o["delivery_date"] == "2026/12/08"
+    # 明確日期那一句沒有欄位關鍵字：不知道是哪一個，不替 AI 決定
+    o = clean_one(order(customer="海風貿易", pickup_date="2026/12/04", delivery_date="2026/12/05"),
+                  change_text(original, "【異動】改 12/8"))
+    assert (o["pickup_date"], o["delivery_date"]) == ("2026/12/04", "2026/12/05")
 
 
 # ---------- 【異動】的相對日期位移（AI 不會算日期，改用規則） ----------
@@ -329,6 +350,26 @@ def test_keywordless_shift_needs_the_clause_to_end_after_the_days():
     # 有關鍵字的句子照舊（不看後面）
     assert shift(change("【異動】提貨提前一天出發"), TODAY) == [("pickup", -1)]
     assert shift(change("【異動】交貨延後一天通知客戶"), TODAY) == [("delivery", 1)]
+
+
+def test_shipping_word_and_a_keyword_right_after_the_days_are_shift_targets():
+    """final review Minor 9：「延後一天出貨」以前完全不套（出貨不是關鍵字，動詞後面又接了字）。"""
+    shift = bot_ai.relative_date_shift
+
+    def change(text):
+        return change_text("明天 12/4 客戶：銀河電子 取貨：桃園市龜山區文化一路 100 號 9:00", text)
+
+    assert shift(change("【異動】出貨延後一天"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】延後一天出貨"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】提前兩天交貨"), TODAY) == [("delivery", -2)]
+    assert shift(change("【異動】延後一天 到貨"), TODAY) == [("delivery", 1)]
+    # 後面接的不是欄位關鍵字：照舊不算
+    assert shift(change("【異動】請提前一天通知司機"), TODAY) == []
+    # 有沒有位移的字（不管套不套得上），給呼叫端判斷要不要提醒核對
+    assert bot_ai.has_shift_verb(change("【異動】請提前一天通知司機")) is True
+    assert bot_ai.has_shift_verb(change("【異動】交貨時間改 15:00前")) is False
+    assert bot_ai.has_shift_verb(change_text("備註：提貨延後一天", "【異動】交貨時間改 15:00前")) is False
+    assert bot_ai.has_shift_verb("提貨延後一天") is False  # 不是異動工作
 
 
 def test_relative_date_shift_finds_the_keyword_in_the_same_clause():
@@ -481,6 +522,21 @@ def test_match_never_cuts_a_word_in_the_middle():
     assert o["missing"] == []
     # 切點要在標點、空白、欄位標籤旁邊：沒有分隔的「取貨台北市…」也找得到完整的地點
     assert bot_ai.closest_in_text("新北市汐止區大同路二段10號", "取貨台北市汐止區大同路二段10號") == "台北市汐止區大同路二段10號"
+
+
+def test_match_never_ends_right_after_zhi_in_an_address():
+    """final review Minor 10：「3 號之1」不能被切成「3 號之」（台灣地址常見的「之 N」，司機會拿到少一截的地址）。"""
+    text = "客戶：測試光電\n取貨：桃園市龜山區文化一路3號之1\n交貨：新竹市測試路8號"
+    assert bot_ai.closest_in_text("桃園市龜山區文化一路3號之一", text) == "桃園市龜山區文化一路3號之1"
+    # 長度差太多、整段找不到：寧可標「請核對」，也不要回少一截的「3號之」
+    assert bot_ai.closest_in_text("龜山區文化一路3號之一", text) is None
+    ai = {"orders": [order(customer="測試光電", pickup_place="龜山區文化一路3號之一")]}
+    o = bot_ai.clean_orders(ai, text, "專車")["orders"][0]
+    assert o["pickup_place"] == "龜山區文化一路3號之一" and "取貨地點" + bot_ai.CHECK_SUFFIX in o["missing"]
+    spaced = "取貨：桃園市龜山區文化一路 3 號之 1，張先生"
+    assert bot_ai.closest_in_text("桃園市龜山區文化一路3號之一", spaced) == "桃園市龜山區文化一路 3 號之 1"
+    assert bot_ai._cut_ok("3號之1", 3, start=False) is False
+    assert bot_ai._cut_ok("3號之", 3, start=False) is True  # 行尾照舊可以
 
 
 def test_match_tie_between_different_places_is_flagged_not_guessed():

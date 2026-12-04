@@ -17,6 +17,8 @@ from .line_send import Outgoing
 
 BOT_ACTOR = "LINE 機器人"
 AUTO_RELEASE_ACTOR = "自動放行"
+# 【異動】有「延後／提前 N 天」的字，卻沒有任何日期被位移（寫法認不出來、單上沒日期、或其實是「請提前一天通知」）
+SHIFT_UNAPPLIED = "有『延後/提前』但沒套用，請核對日期"
 FLEET_ROLES = ("大車", "小車")
 
 # 【異動】只覆蓋 AI 這次「有讀到值」的欄位（同舊機器人 applyChange_ 的 toRow_）；沒讀到的、來源欄位、急單都不動。
@@ -243,6 +245,7 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
     """AI 讀 `text`、把結果套到 `ids` 這幾張單。`waiting`：這是等原訊息讀完才處理的【異動】，結果也寫回事件的備註。"""
     results = bot_ai.read_orders(text, job["group_role"], clock.today()).get("orders") or []
     shifts = bot_ai.relative_date_shift(text, clock.today())  # 「提貨延後一天」：AI 不會算日期，用規則算
+    shift_words = bot_ai.has_shift_verb(text)
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
         # 日期位移是規則，不靠 AI 讀到什麼：只有一張原單時，AI 沒讀出內容位移照樣套；
@@ -250,9 +253,16 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
         if not ai_jobs.finish_in(conn, job["id"], "異動中" if results or shifts else "異動：AI 沒讀出內容"):
             return []  # 工作已被別條路徑結案，不重複套用
         if not results and not shifts:
+            note = "異動：AI 沒讀出內容" + (f"；{SHIFT_UNAPPLIED}" if shift_words else "")
+            conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", (note, job["id"]))
             if waiting:
-                _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：AI 沒讀出內容")
-            return []
+                _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：AI 沒讀出內容"
+                                    + (f"；{SHIFT_UNAPPLIED}" if shift_words else ""))
+            if not shift_words:
+                return []
+            nos = [row["order_no"] for row in (db.one(conn, "SELECT order_no FROM orders WHERE id = ?", (i,)) for i in ids)
+                   if row]
+            return [_shift_unapplied_notice(nos, text)]
         rows = {order_id: db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,)) for order_id in ids}
         skipped = [f"#{order_id}（找不到，沒動）" for order_id, row in rows.items() if row is None]  # 排隊期間單被刪掉了
         found = [row for row in rows.values() if row is not None]
@@ -264,6 +274,7 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
         done: list[str] = []
         unchanged: list[str] = []
         lacking: list[str] = []
+        shifted = False  # 有沒有任何一張單的日期被位移
         for order, x in pairs:
             order_id = order["id"]
             if order["status"] == "cancelled":  # 排隊期間被取消了：不再改它
@@ -280,6 +291,7 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
                 data["missing_fields"] = fields["missing_fields"]
             moved, no_base = _shift_dates(order, shifts)  # 相對位移以單上目前的日期為底，蓋掉 AI 讀的日期
             data.update(moved)
+            shifted = shifted or bool(moved)
             lacking += [f"{order['order_no']}：單上沒有{label}，沒套用日期位移" for label in no_base]
             if x is None and not data:
                 continue  # 位移沒有可以動的日期（單上沒填）：這張沒讀到內容的原單照舊不動
@@ -313,6 +325,9 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
                 parts.append("、".join(untouched) + " 沒有對到異動，沒動")
             if unmatched:
                 parts.append("對不到原單、沒有套用：" + "、".join(f"「{_result_label(x)}」" for x in unmatched))
+        if shift_words and not shifted:
+            parts.append(SHIFT_UNAPPLIED)
+            outgoing.append(_shift_unapplied_notice([row["order_no"] for row in found], text))
         note = "；".join(parts)
         conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", (note, job["id"]))
         if waiting:
@@ -320,6 +335,14 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
         if unmatched:  # 放在 _set_waiting_result 後面：它會把 pending 的事件改回 auto
             outgoing += _park_unmatched(conn, job, unmatched, note)
     return outgoing
+
+
+def _shift_unapplied_notice(order_nos: list[str], text: str) -> Outgoing:
+    """有「延後／提前 N 天」卻沒有日期被位移：通知提醒對象核對，附上異動內容（不能群組回了「更新中」、單卻悄悄沒動）。"""
+    _, change = bot_ai.split_change(text)
+    quoted = " ".join((change or "").split())[:60]
+    who = "、".join(order_nos) or "回覆原訊息"
+    return Outgoing("notify", f"{who} 的【異動】寫了「延後/提前」，但沒有套用到任何日期，請核對日期：「{quoted}」")
 
 
 def _norm_customer(value: Any) -> str:

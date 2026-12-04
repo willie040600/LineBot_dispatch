@@ -23,7 +23,6 @@ npx wrangler d1 execute taisong-line-inbox --remote --file=schema.sql
 # 3. 設定機密值（每行執行後會提示貼上數值）
 npx wrangler secret put CHANNEL_SECRET     # LINE Developers → Messaging API 的 Channel secret
 npx wrangler secret put RELAY_PULL_KEY     # 自己產生的長亂數，看板端要填同一組
-npx wrangler secret put SHADOW_GAS_URL     # 選填：舊 Google Apps Script 網址，並行轉送；不用就不要設
 
 # 4. 部署
 npx wrangler deploy
@@ -51,4 +50,4 @@ LINE_RELAY_KEY=與RELAY_PULL_KEY相同的值
 node relay/test_relay.mjs
 ```
 
-不需安裝任何套件；以記憶體模擬 D1 與舊系統轉送。
+不需安裝任何套件；以記憶體模擬 D1。

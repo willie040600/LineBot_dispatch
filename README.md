@@ -274,7 +274,7 @@ npx.cmd wrangler tail
 | 指令 | 測什麼 | 需要 |
 | --- | --- | --- |
 | `.venv\Scripts\python -m pytest -q -p no:cacheprovider` | 看板與機器人全部測試（暫存資料庫、假的 AI 與假的 LINE，不連網） | Python 套件 |
-| `node relay/test_relay.mjs` | 中繼站簽章驗證、拉取、確認刪除、並行轉送（用記憶體模擬 D1），不需安裝套件 | Node |
+| `node relay/test_relay.mjs` | 中繼站簽章驗證、拉取、確認刪除（用記憶體模擬 D1），不需安裝套件 | Node |
 | `.venv\Scripts\python tools\bonsai_smoke.py` | Bonsai 冒煙測試：文字、圖片各一次，量時間與顯示記憶體 | Bonsai 已啟動 |
 | `.venv\Scripts\python tools\eval_orders.py --url http://127.0.0.1:8088` | 讀單準確度：14 則虛構訊息逐欄比對標準答案 | Bonsai 已啟動 |
 
@@ -395,7 +395,6 @@ npx.cmd wrangler tail
 | `LINE_CHANNEL_ACCESS_TOKEN` | 這台電腦的 `local_settings.env` | 回覆、推播、下載圖片檔案、查名稱 |
 | `CHANNEL_SECRET` | Cloudflare Worker 祕密 | 驗證 LINE 簽章 |
 | `RELAY_PULL_KEY` | Cloudflare Worker 祕密 | 驗證看板的拉取與確認請求 |
-| `SHADOW_GAS_URL` | 已刪除（現在不設） | 試跑期原本用來並行轉送舊系統；中繼站程式還保留這個選用功能，不設就不轉送 |
 
 - `local_settings.env` 在 `.gitignore` 裡，由 `app/local_config.py` 讀進環境變數。Cloudflare 的祕密在 `relay/` 資料夾用 `npx.cmd wrangler secret put 名稱` 設定（會叫你貼上值，畫面不顯示）；`npx.cmd wrangler secret list` 可以看有哪些名稱（看不到值）。
 - 產生 `RELAY_PULL_KEY`（同時填進 `LINE_RELAY_KEY`）：

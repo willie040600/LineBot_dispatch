@@ -71,7 +71,7 @@ async function eventId(event) {
   return `sha256:${toHex(digest)}`;
 }
 
-async function handleLine(request, env, ctx) {
+async function handleLine(request, env) {
   // 貼上祕密時常多帶空白或換行（舊中繼站也是先 trim 再比對）。
   const secret = (env.CHANNEL_SECRET || "").trim();
   if (!secret) return text("relay not configured", 500);
@@ -109,17 +109,6 @@ async function handleLine(request, env, ctx) {
     }
   }
 
-  // 確定寫入成功後才並行轉送舊系統；轉送失敗不影響回給 LINE 的 200。
-  const shadowUrl = (env.SHADOW_GAS_URL || "").trim();
-  if (shadowUrl && ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(
-      fetch(shadowUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-line-signature": signature },
-        body: rawBody,
-      }).catch((err) => console.error("shadow forward failed", err)),
-    );
-  }
   return text("OK", 200);
 }
 
@@ -171,7 +160,7 @@ export default {
     try {
       if (pathname === "/" && (method === "GET" || method === "HEAD")) return text("relay ok");
       // 一律 await，D1 拋出的錯誤才會被下面的 catch 接住並回 500。
-      if (pathname === "/line") return method === "POST" ? await handleLine(request, env, ctx) : text("method not allowed", 405);
+      if (pathname === "/line") return method === "POST" ? await handleLine(request, env) : text("method not allowed", 405);
       if (pathname === "/inbox/pull") return method === "GET" ? await handlePull(request, env) : text("method not allowed", 405);
       if (pathname === "/inbox/ack") return method === "POST" ? await handleAck(request, env) : text("method not allowed", 405);
       return text("not found", 404);

@@ -64,7 +64,7 @@ class FakeD1 {
 }
 
 function makeEnv(overrides = {}) {
-  return { CHANNEL_SECRET: SECRET, RELAY_PULL_KEY: PULL_KEY, SHADOW_GAS_URL: "", INBOX_DB: new FakeD1(), ...overrides };
+  return { CHANNEL_SECRET: SECRET, RELAY_PULL_KEY: PULL_KEY, INBOX_DB: new FakeD1(), ...overrides };
 }
 
 function makeCtx() {
@@ -174,47 +174,24 @@ test("POST /line 缺 webhookEventId 時改用事件內容 SHA-256", async () => 
   assert.match([...env.INBOX_DB.rows.keys()][0], /^sha256:[0-9a-f]{64}$/);
 });
 
-test("POST /line D1 寫入失敗 → 500（讓 LINE 重送），也不轉送舊系統", async () => {
-  const env = makeEnv({ SHADOW_GAS_URL: "https://shadow.example.test/exec" });
+test("POST /line D1 寫入失敗 → 500（讓 LINE 重送）", async () => {
+  const env = makeEnv();
   env.INBOX_DB.failWrites = true;
+  const res = await postLine(env, [lineEvent("01JFAIL")]);
+  assert.equal(res.status, 500);
+});
+
+test("POST /line 不會往外轉送（舊系統並行轉送已拿掉）", async () => {
+  const env = makeEnv({ SHADOW_GAS_URL: "https://shadow.example.test/exec" });
   const calls = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (...args) => { calls.push(args); return new Response("ok"); };
   try {
     const ctx = makeCtx();
-    const res = await postLine(env, [lineEvent("01JFAIL")], { ctx });
-    assert.equal(res.status, 500);
+    const res = await postLine(env, [lineEvent("01JNOFWD")], { ctx });
+    assert.equal(res.status, 200);
     assert.equal(ctx.pending.length, 0);
     assert.equal(calls.length, 0);
-  } finally {
-    globalThis.fetch = realFetch;
-  }
-});
-
-test("POST /line 設定 SHADOW_GAS_URL → 以 waitUntil 轉送原始內容，不擋 200", async () => {
-  const env = makeEnv({ SHADOW_GAS_URL: "https://shadow.example.test/exec" });
-  const calls = [];
-  let release;
-  const gate = new Promise((resolve) => { release = resolve; });
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    calls.push({ url: String(url), init });
-    await gate; // 模擬舊系統很慢
-    throw new Error("shadow down"); // 而且最後還失敗
-  };
-  try {
-    const ctx = makeCtx();
-    const events = [lineEvent("01JSHADOW")];
-    const raw = JSON.stringify({ destination: "Ubot", events });
-    const res = await postLine(env, events, { ctx, rawBody: raw });
-    assert.equal(res.status, 200, "轉送還沒結束就已回 200");
-    assert.equal(ctx.pending.length, 1);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, "https://shadow.example.test/exec");
-    assert.equal(calls[0].init.headers["x-line-signature"], sign(raw));
-    assert.equal(new TextDecoder().decode(calls[0].init.body), raw);
-    release();
-    await Promise.all(ctx.pending); // 失敗被吞掉，不會拋出
     assert.equal(env.INBOX_DB.rows.size, 1);
   } finally {
     globalThis.fetch = realFetch;

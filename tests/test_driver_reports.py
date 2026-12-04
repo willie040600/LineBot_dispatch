@@ -551,7 +551,8 @@ def test_board_view_leaves_out_trips_of_closed_orders(isolated_db):
     for order, status in zip(dropped, ("cancelled", "completed", "archived")):
         set_order_status(order["id"], status)
     row = panel()["測試阿明"]
-    assert row["trips_today"] == 1
+    # 「今天 N 趟」只排除取消的單：司機跑完、單也結案（或封存）了，趟數不能反而變少（final review Minor 3）
+    assert row["trips_today"] == 3
     assert [t["order_no"] for t in row["open_trips"]] == [kept["order_no"]]
 
 

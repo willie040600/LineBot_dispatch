@@ -73,7 +73,7 @@ def test_unverified_tag_means_dispatched_unverified_and_not_verified(client):
     assert tags_of(client, order["id"]) == []
 
 
-@pytest.mark.parametrize("status", ["completed", "archived"])
+@pytest.mark.parametrize("status", ["completed", "archived", "cancelled"])
 def test_reassigned_tag_is_not_shown_on_a_finished_order(client, status):
     order = make_order()
     line_dispatch(order["id"], "測試阿明")

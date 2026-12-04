@@ -221,7 +221,30 @@ def test_sync_token_stable_reads_and_changes_with_same_second_writes(client):
     assert client.get("/api/sync/token").json()["token"] == b
 
 
+def test_manual_push_respects_the_line_talk_switch(client, monkeypatch):
+    """final review Minor 15：看板手動推播也看「LINE發話」總開關（spec 5.10「所有回覆和推播」）：關閉時只留預覽紀錄、不送出。"""
+    order = verified()
+    called, real = [], line_format.dispatch_one_way_push
+
+    def spy(message, dry_run):
+        called.append(dry_run)
+        return real(message, dry_run)
+
+    monkeypatch.setattr(line_format, "dispatch_one_way_push", spy)
+    response = client.post("/api/push/remind", json={"order_id": order["id"], "dry_run": False})
+    assert response.status_code == 201
+    log = response.json()
+    assert called == [True] and log["status"] == "preview" and log["dry_run"] == 1
+    assert "LINE發話" in log["detail"]
+
+
+def _talk_on() -> None:
+    with db.transaction() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('LINE發話', '開啟', '2026-12-01')")
+
+
 def test_push_releases_database_before_outbound_call(client, monkeypatch):
+    _talk_on()
     order = verified()
     def push(message, dry_run):
         assert order["order_no"] in message and dry_run is False

@@ -101,15 +101,15 @@ def board_view(today: date) -> list[dict[str, Any]]:
     """
     from . import service  # 避免循環匯入
 
-    day, closed = today.isoformat(), service.CLOSED_STATUSES
+    day = today.isoformat()
     with db.reading() as conn:
         people = db.rows(conn, "SELECT * FROM drivers WHERE active = 1 ORDER BY id")
         live = live_trips(conn, today)
-        dated = db.rows(
+        dated = db.rows(  # 今天幾趟：只排除取消的單；跑完、結案或封存的照樣算，趟數才不會反而變少
             conn,
             "SELECT t.driver FROM trips t JOIN orders o ON o.id = t.order_id "
-            f"WHERE t.trip_date = ? AND TRIM(t.driver) != '' AND o.status NOT IN ({_marks(closed)})",
-            (day, *closed),
+            "WHERE t.trip_date = ? AND TRIM(t.driver) != '' AND o.status != 'cancelled'",
+            (day,),
         )
         finished = db.rows(
             conn,

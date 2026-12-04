@@ -108,7 +108,12 @@ def test_auto_release_mode_skips_verify_when_clean(bot_db, monkeypatch):
     clean, red = orders()
     assert clean["status"] == "ready_dispatch" and clean["verified"] == 1
     assert clean["verified_by"] == "自動放行"
-    assert audit_actors(clean["id"]) == ["自動放行"]
+    # 建單紀錄仍是 LINE 機器人建的，另外一列核對紀錄記「自動放行」（final review Minor 1）
+    assert audit_actors(clean["id"]) == ["LINE 機器人", "自動放行"]
+    with db.reading() as conn:
+        actions = [r["action"] for r in db.rows(conn, "SELECT action FROM audit_logs WHERE order_id = ? ORDER BY id",
+                                                (clean["id"],))]
+    assert actions == ["order_created", "order_verified"]
 
     # 有紅燈（日期與星期不符）→ 照樣停在待核對
     assert red["status"] == "pending_verify" and red["verified"] == 0 and red["verified_by"] == ""

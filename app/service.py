@@ -11,7 +11,7 @@ from typing import Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from . import ai_stats, clock, db, guardrails, line_format, line_ingest
+from . import ai_stats, clock, db, guardrails, line_format, line_ingest, settings
 from . import textutil as tu
 
 
@@ -225,8 +225,8 @@ def _order_tags(order: dict[str, Any], trips: list[dict[str, Any]]) -> list[str]
         tags.append(f"缺資料：{order['missing_fields'].strip()}")
     if order.get("dispatched_unverified") and not order["verified"]:
         tags.append("尚未核對")
-    # 單已經完成或封存，就沒有「請確認原司機已知道」的事了
-    if order["status"] not in ("completed", "archived") and any(t.get("reassigned_via_line") for t in trips):
+    # 單已經結案（完成、封存或取消），就沒有「請確認原司機已知道」的事了
+    if order["status"] not in CLOSED_STATUSES and any(t.get("reassigned_via_line") for t in trips):
         tags.append("換司機，請確認原司機已知道")
     if order.get("created_by") == "ai":
         tags.append("AI 建單")
@@ -639,19 +639,19 @@ def create_order_in(conn: sqlite3.Connection, data: dict[str, Any], actor: str) 
         _replace_items(conn, order_id, items)
 
     findings = _recompute_guardrails(conn, order_id)
-    if data.get("auto_verify_if_clean") and not guardrails.unresolved_reds(findings):
-        actor = str(data.get("auto_verify_actor") or actor)
-        db.update(conn, "orders", order_id, {
-            "status": "ready_dispatch",
-            "verified": 1,
-            "verified_by": actor,
-            "verified_at": now_str,
-        })
-
     detail = f"建立訂單 {order_no} v1（來源：{data.get('source') or 'manual'}）"
     if post_1630:
         detail += "［16:30 快照後新增］"
-    db.audit(conn, "order_created", actor, detail, order_id=order_id)
+    db.audit(conn, "order_created", actor, detail, order_id=order_id)  # 建單的人照實記（例如 LINE 機器人）
+    if data.get("auto_verify_if_clean") and not guardrails.unresolved_reds(findings):
+        verifier = str(data.get("auto_verify_actor") or actor)
+        db.update(conn, "orders", order_id, {
+            "status": "ready_dispatch",
+            "verified": 1,
+            "verified_by": verifier,
+            "verified_at": now_str,
+        })
+        db.audit(conn, "order_verified", verifier, "沒有紅燈，自動放行到待派車（核對模式：自動放行）", order_id=order_id)
     if line_event_id := str(data.get("line_event_id") or "").strip():
         # 與建單同一個交易：訊息已被別人轉過單就整筆復原，不會重複建單。
         line_ingest.mark_converted_in(conn, line_event_id, order_id, actor)
@@ -1375,8 +1375,14 @@ def create_push_reminder(
         if not row:
             raise db.NotFoundError(f"找不到訂單 #{order_id}")
         order = _hydrate_order(conn, row, include_audit=False)
+        # 「LINE發話」總開關關閉時，人按的手動推播也只留預覽紀錄、不送出（spec 5.10：所有回覆和推播）
+        muted = not dry_run and settings.get("LINE發話", conn) != "開啟"
     message = line_format.build_reminder_message(order, custom_note)
+    if muted:
+        dry_run = True
     status, detail = line_format.dispatch_one_way_push(message, dry_run=dry_run)
+    if muted:
+        detail = "「LINE發話」是關閉的，只留紀錄、沒有送出"
     with db.transaction() as conn:
         log_id = db.insert(conn, "push_logs", {
             "order_id": order_id,

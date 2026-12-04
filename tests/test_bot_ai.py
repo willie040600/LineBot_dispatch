@@ -237,6 +237,15 @@ def test_change_job_date_fallback_comes_from_the_change_part():
     assert o["pickup_date"] == "2026/12/10"
 
 
+def test_explicit_change_date_override_can_be_turned_off_for_several_orders():
+    """final re-review N1：好幾張原單時由 bot_apply 決定哪一張套異動寫明的日期，讀單這一步不替每一筆都蓋掉。"""
+    original = "客戶：海風貿易 提貨：12/4 09:00 台北市內湖區瑞光路 200 號 交貨：12/5 基隆港東岸碼頭"
+    text = change_text(original, "【異動】交貨改 12/8")
+    ai = order(customer="海風貿易", pickup_date="2026/12/04", delivery_date="2026/12/05")
+    o = bot_ai.clean_orders({"orders": [ai]}, text, "專車", today=TODAY, change_dates=False)["orders"][0]
+    assert o["delivery_date"] == "2026/12/05"
+
+
 def test_explicit_change_date_next_to_a_field_word_wins_over_the_ai_date():
     """final review Minor 12：異動寫了「交貨改 12/8」，AI 卻照抄原文的 12/5（在原文裡，以前算有出處）：
     異動內容同一句裡有欄位關鍵字的明確日期，那個欄位以它為準。"""

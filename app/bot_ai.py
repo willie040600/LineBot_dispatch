@@ -351,7 +351,7 @@ def date_near_keyword(words, dates, text):
     return None
 
 
-def fix_dates_from_text(o, text, today):
+def fix_dates_from_text(o, text, today, change_dates=True):
     """日期要出自原文：原文有寫月/日、AI 填的取貨日或交貨日卻不是其中任何一個、又沒有相對的字撐腰
     （小模型常把日期填成今天），就換成原文的日期。AI 沒填的欄位不補；原文完全沒有月/日就不動（走提示詞的預設規則）。
 
@@ -384,9 +384,10 @@ def fix_dates_from_text(o, text, today):
             day = dates[0][0]
         if day:
             o[key] = f"{day:%Y/%m/%d}"
-    if change is not None:
+    if change is not None and change_dates:
         # 異動內容同一句裡有欄位關鍵字的明確日期（「交貨改 12/8」），那個欄位以它為準：AI 照抄原文的舊日期
-        # 也「有出處」，上面擋不下來；AI 沒填也補上。不知道屬於哪個欄位的日期不替 AI 決定
+        # 也「有出處」，上面擋不下來；AI 沒填也補上。不知道屬於哪個欄位的日期不替 AI 決定。
+        # `change_dates=False`：原單有好幾張，不知道是哪一張的日期，由 bot_apply 只套給異動裡點名的客戶
         written, _ = change_explicit_dates(change, today)
         for field, key in (("pickup", "pickup_date"), ("delivery", "delivery_date")):
             if field in written:
@@ -426,7 +427,7 @@ def fix_time(value, text):
     return ""  # 原文根本沒有這個時間，是 AI 編的
 
 
-def clean_orders(result, text, role, today=None):
+def clean_orders(result, text, role, today=None, change_dates=True):
     # 小模型就算提示詞寫了還是會犯的錯，在這裡用固定規則修掉
     # today 只有華碩標題日期用得到；沒傳（None）就跳過那一條。這裡改的是 AI 讀出的日期，
     # 之後 bot_apply.fix_asus_date 才會依「華碩日期順延」設定往後挪，順序不能反
@@ -445,7 +446,7 @@ def clean_orders(result, text, role, today=None):
             if isinstance(v, str) and v.strip().lower() in BLANKS:
                 o[k] = ""
         if today:  # 日期也要出自原文：AI 常把取貨日、交貨日填成今天，原文明明寫了別天
-            fix_dates_from_text(o, text, today)
+            fix_dates_from_text(o, text, today, change_dates)
         for k in ("pickup_time", "delivery_time"):
             o[k] = fix_time(o[k], text)
         # 客戶、地點要從原文取：AI 改寫的（例如「龜山」少了「山」）換回原文的寫法；原文找不到像的就留著，請人核對。
@@ -547,12 +548,14 @@ def _check_orders_shape(result: dict[str, Any]) -> None:
         raise ai_draft.AiBadOutput("AI 回傳的 orders 格式不對或缺欄位")
 
 
-def read_orders(text: str, role: str, today: date) -> dict[str, Any]:
-    """讀一則 LINE 訊息，回傳 `{"orders": [...]}`（已用 clean_orders 修掉小模型常犯的錯）。"""
+def read_orders(text: str, role: str, today: date, *, change_dates: bool = True) -> dict[str, Any]:
+    """讀一則 LINE 訊息，回傳 `{"orders": [...]}`（已用 clean_orders 修掉小模型常犯的錯）。
+
+    `change_dates=False`：【異動】的明確日期不蓋到每一筆結果上（原單有好幾張時，見 `bot_apply._apply_change`）。"""
     system = ORDER_PROMPT.replace("{TODAY}", f"{today:%Y/%m/%d}")
     result = ai_draft.chat_json(system, "【群組】" + role + "\n【訊息】\n" + text, ORDER_SCHEMA)
     _check_orders_shape(result)
-    return clean_orders(result, text, role, today)
+    return clean_orders(result, text, role, today, change_dates)
 
 
 def match_dispatch(text: str, open_orders: list[dict]) -> dict[str, Any]:

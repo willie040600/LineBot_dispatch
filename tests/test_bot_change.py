@@ -1425,6 +1425,59 @@ def test_change_applies_the_matched_result_and_parks_the_rest(bot_db, monkeypatc
     assert second["order_no"] in note and "測試別家" in note
 
 
+TWO_CUSTOMERS_MSG = ("客戶：測試光電\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n\n"
+                     "客戶：測試精密\n提貨：12/10 10:00 測試丙倉\n交貨：測試丁倉")
+
+
+def two_customer_orders() -> list[dict]:
+    """一則訊息建了兩張單：測試光電、測試精密，取貨日都是 12/10。"""
+    base = {"origin": "測試甲倉", "destination": "測試乙倉", "ship_date": "2026-12-10", "source": "line_text",
+            "source_text": TWO_CUSTOMERS_MSG, "source_group_role": "專車", "source_message_id": "m-orig",
+            "source_user_id": USER, "created_by": "ai"}
+    return [service.create_order({**base, "customer": name}) for name in ("測試光電", "測試精密")]
+
+
+def test_explicit_change_date_moves_only_the_order_whose_customer_is_named(bot_db, monkeypatch):
+    """final re-review N1：「測試精密 提貨改 12/12」不能把測試光電的取貨日也改成 12/12。"""
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電", pickup_date="2026/12/10"),
+                                    ai_order(customer="測試精密", pickup_date="2026/12/12"))])
+    first, second = two_customer_orders()
+
+    with clock.at("2026-12-03T09:00:00"):
+        reply("e-change", "【異動】測試精密 提貨改 12/12")
+        run_jobs()
+
+    assert get_order(first["id"])["ship_date"] == "2026-12-10"
+    assert get_order(second["id"])["ship_date"] == "2026-12-12"
+
+
+def test_explicit_change_date_still_wins_for_the_named_customer_when_the_ai_copied_the_old_date(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電", pickup_date="2026/12/10"),
+                                    ai_order(customer="測試 精密", pickup_date="2026/12/10"))])  # AI 照抄原文的 12/10
+    first, second = two_customer_orders()
+
+    with clock.at("2026-12-03T09:00:00"):
+        reply("e-change", "【異動】測試 精密 提貨改 12/12")  # 空白不影響（跟對單同一套去空白比對）
+        run_jobs()
+
+    assert get_order(first["id"])["ship_date"] == "2026-12-10"
+    assert get_order(second["id"])["ship_date"] == "2026-12-12"
+
+
+def test_explicit_change_date_without_a_customer_is_not_forced_onto_several_orders(bot_db, monkeypatch):
+    """好幾張原單、異動沒寫是哪個客戶：明確日期不替任何一張決定，照 AI 各自讀到的（這裡兩張都照抄 12/10）。"""
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電", pickup_date="2026/12/10"),
+                                    ai_order(customer="測試精密", pickup_date="2026/12/10"))])
+    first, second = two_customer_orders()
+
+    with clock.at("2026-12-03T09:00:00"):
+        reply("e-change", "【異動】提貨改 12/12")
+        run_jobs()
+
+    assert get_order(first["id"])["ship_date"] == "2026-12-10"
+    assert get_order(second["id"])["ship_date"] == "2026-12-10"
+
+
 def test_relative_shift_in_a_multi_order_change_moves_only_the_matched_order(bot_db, monkeypatch):
     fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電 B", pickup_date="2026/12/10"))])
     first, second = make_orders(2)  # 取貨日都是 12/10

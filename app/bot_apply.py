@@ -243,12 +243,14 @@ def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
 
 def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bool = False) -> list[Outgoing]:
     """AI 讀 `text`、把結果套到 `ids` 這幾張單。`waiting`：這是等原訊息讀完才處理的【異動】，結果也寫回事件的備註。"""
-    results = bot_ai.read_orders(text, job["group_role"], clock.today()).get("orders") or []
+    single = len(ids) == 1
+    # 異動寫明的日期（Minor 12）：只有一張原單時，讀單那一步就蓋到結果上；好幾張時只給異動裡點名的客戶（下面）
+    results = bot_ai.read_orders(text, job["group_role"], clock.today(), change_dates=single).get("orders") or []
     shifts = bot_ai.relative_date_shift(text, clock.today())  # 「提貨延後一天」：AI 不會算日期，用規則算
     shift_words = bot_ai.has_shift_verb(text)
     change = bot_ai.split_change(text)[1] or ""
     written_dates, _ = bot_ai.change_explicit_dates(change, clock.today())
-    stated = {_DATE_FIELD_OF[f] for f in written_dates}  # 異動內容寫明的日期（Minor 12）：一定算這次改的
+    flat_change = _norm_customer(change)
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
         # 日期位移是規則，不靠 AI 讀到什麼：只有一張原單時，AI 沒讀出內容位移照樣套；
@@ -284,7 +286,13 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
                 skipped.append(f"{order['order_no']}（已取消，沒動）")
                 continue
             data: dict[str, Any] = {}
+            # 異動寫明的日期一定算這次改的；好幾張原單時只算給客戶名稱寫在異動內容裡的那幾張（N1）
+            customer = _norm_customer(order["customer"])
+            named = single or bool(customer and customer in flat_change)
+            stated = {_CHANGE_DATE_KEYS[f][1] for f in written_dates} if named else set()
             if x is not None:
+                if named and not single:  # 只有一張原單時 read_orders 已經蓋過了
+                    x.update({_CHANGE_DATE_KEYS[f][0]: f"{day:%Y/%m/%d}" for f, day in written_dates.items()})
                 fix_asus_date(conn, x, job)
                 fields = order_fields(x, job)
                 data = {k: fields[k] for k in _CHANGE_FIELDS
@@ -341,7 +349,8 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
     return outgoing
 
 
-_DATE_FIELD_OF = {"pickup": "ship_date", "delivery": "delivery_date"}
+# 異動寫明的日期屬於哪個欄位 → (AI 結果的鍵, 看板欄位)
+_CHANGE_DATE_KEYS = {"pickup": ("pickup_date", "ship_date"), "delivery": ("delivery_date", "delivery_date")}
 
 
 def _change_baseline(order: dict[str, Any]) -> dict[str, Any] | None:

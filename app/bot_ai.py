@@ -92,7 +92,10 @@ CHECK_SUFFIX = "請核對"  # missing 裡「取貨地點請核對」這類提醒
 # 日期從原文取（每個群組都一樣）：原文寫明的「月/日」；前後不能黏著數字或另一個斜線（年份、小數、分數）。
 # 用小數點寫的（12.5）後面接貨量單位或「前、後、點、時」的是貨量或時間（5.2 才、10.30 前），不是日期
 EXPLICIT_DATE = re.compile(r"(?<![\d./／])(\d{1,2})([/／.])(\d{1,2})(?![\d/／])")
-QUANTITY_UNIT = re.compile(r"\s*(?:才|板|件|張|箱|噸|公斤|公噸|kg|立方|cbm|%|％|桶|袋|前|後|點|時)", re.I)
+# 貨量單位：「1/2 板」「5.2 才」不是日期。小數點的寫法（10.30前）另外還排除時間字「前後點時」，斜線的不排除（「12/5前」是日期）
+_CARGO_UNITS = "才|板|件|張|箱|噸|公斤|公噸|kg|立方|cbm|%|％|桶|袋"
+CARGO_UNIT = re.compile(rf"\s*(?:{_CARGO_UNITS})", re.I)
+QUANTITY_UNIT = re.compile(rf"\s*(?:{_CARGO_UNITS}|前|後|點|時)", re.I)
 PICKUP_WORDS = "提貨|取貨"
 DELIVERY_WORDS = "交貨|到貨|送貨|送達|配送時間|配送"
 WEEKDAY_WORD = re.compile(r"(?:週|周|星期|禮拜)([一二三四五六日天])")
@@ -102,13 +105,18 @@ AI_DATE = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")
 CHANGE_HEADER = "\n\n【異動內容，以這裡為準】\n"
 
 
-# 【異動】的相對日期位移：「提貨延後一天」「交貨提前 2 天」；關鍵字（提貨…）可省，後面的「日期」「時間」可有可無（「提貨時間延後一天」仍只動提貨）
-RELATIVE_SHIFT = re.compile(
-    r"(提貨|取貨|出車|裝貨|交貨|送貨|到貨|配送)?(?:日期|時間)?(延後|往後|順延|延到後|提前|提早|往前)\s*(\d+|一|兩|二|三|四|五)\s*(?:天|日)")
+# 【異動】的相對日期位移：「提貨延後一天」「交貨要延後兩天」「出車日期提前 3 日」「延一天」。
+# 動詞（延後、往後、順延、延到後、提前、提早、往前、單獨一個「延」）加數字（阿拉伯或中文一到十、兩）加「天／日」；
+# 對象（提貨…）不一定緊貼在動詞前面：同一句（不跨 ，,。；;、 換行）裡，動詞前 SHIFT_KEYWORD_REACH 個字內找，
+# 找得到幾個取離動詞最近的；一個都沒有就是兩個日期都動。
+SHIFT_VERB = re.compile(r"(延後|往後|順延|延到後|提前|提早|往前|延)\s*(\d+|[一二兩三四五六七八九十])\s*(?:天|日)")
 SHIFT_TARGETS = {"提貨": "pickup", "取貨": "pickup", "出車": "pickup", "裝貨": "pickup",
                  "交貨": "delivery", "送貨": "delivery", "到貨": "delivery", "配送": "delivery"}
+SHIFT_KEYWORD = re.compile("|".join(SHIFT_TARGETS))
+SHIFT_KEYWORD_REACH = 8
+SHIFT_CLAUSE_BREAK = re.compile(r"[，,。；;、\n]")
 SHIFT_EARLIER = ("提前", "提早", "往前")
-SHIFT_NUMBERS = {"一": 1, "兩": 2, "二": 2, "三": 3, "四": 4, "五": 5}
+SHIFT_NUMBERS = {"一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
 
 def split_change(text):
@@ -219,7 +227,7 @@ def explicit_dates(text, today):
     """
     found = []
     for m in EXPLICIT_DATE.finditer(text):
-        if m.group(2) == "." and QUANTITY_UNIT.match(text, m.end()):
+        if (QUANTITY_UNIT if m.group(2) == "." else CARGO_UNIT).match(text, m.end()):
             continue
         day = unassigned.resolve_month_day(int(m.group(1)), int(m.group(3)), today)
         if day:
@@ -227,23 +235,63 @@ def explicit_dates(text, today):
     return found
 
 
+def _shift_clauses(change):
+    """異動內容切成一句一句（不跨 ，,。；;、 換行）→ [句子]。"""
+    return [clause for clause in SHIFT_CLAUSE_BREAK.split(change) if clause.strip()]
+
+
+def _nearest_keyword(clause, start, end, *, before_only):
+    """一句裡離 [start, end) 最近的欄位關鍵字對應的 "pickup" / "delivery"；沒有回 None。
+
+    動詞（before_only=True）只在它前面 SHIFT_KEYWORD_REACH 個字內找；明確日期在整句裡找（關鍵字在日期前或後都算）。
+    """
+    best, best_distance = None, None
+    scope = clause[max(0, start - SHIFT_KEYWORD_REACH):start] if before_only else clause
+    offset = max(0, start - SHIFT_KEYWORD_REACH) if before_only else 0
+    for m in SHIFT_KEYWORD.finditer(scope):
+        kw_start, kw_end = offset + m.start(), offset + m.end()
+        distance = 0 if (kw_start < end and kw_end > start) else min(abs(start - kw_end), abs(kw_start - end))
+        if best_distance is None or distance < best_distance:
+            best, best_distance = SHIFT_TARGETS[m.group(0)], distance
+    return best
+
+
 def relative_date_shift(text, today):
-    """【異動】內容裡的相對日期位移（「提貨延後一天」「交貨提前 2 天」）→ [(對象, 天數)]，沒有就回空 list。
+    """【異動】內容裡的相對日期位移（「提貨延後一天」「交貨要延後兩天」「延一天」）→ [(對象, 天數)]，沒有就回空 list。
 
     小模型不會算日期（「提貨延後一天」它照樣把日期寫成原來的），所以位移用規則算，不問 AI。這裡只認出位移的字：
-    對象是 "pickup"（提貨、取貨、出車、裝貨）、"delivery"（交貨、送貨、到貨、配送），沒寫關鍵字是 ""（兩個日期都要動，
-    交給呼叫端看單上有哪些日期）；延後、往後、順延、延到後是正的天數，提前、提早、往前是負的。
-    只看異動內容（原文裡的字不算）；異動內容有寫明確的「月/日」就以那個日期為準，不套相對位移（回空 list）。
+    * 天數：延後、往後、順延、延到後、延（單獨）是正的，提前、提早、往前是負的；數字可以是阿拉伯數字或中文一到十、兩。
+    * 對象："pickup"（提貨、取貨、出車、裝貨）、"delivery"（交貨、送貨、到貨、配送）。關鍵字在同一句裡、動詞前 8 個字內找，
+      中間可以夾別的字（交貨日、交貨要、交貨的時間）；一句裡有兩種關鍵字取離動詞最近的。同一句沒有關鍵字，對象是 "both"
+      （兩個日期都要動，單上沒填的那個由呼叫端略過）。
+    * 只看異動內容（原文裡的字不算）。異動內容有寫明確的「月/日」，以那個日期為準：這個日期同一句裡最近的關鍵字
+      是哪個欄位，那個欄位就不套位移，另一個欄位照位移；那一句沒有關鍵字就所有位移都不套（回空 list）。
+      貨量的「1/2 板」不算日期。
     位移的底是呼叫端那張單「目前」的日期，不是 AI 讀出的日期（見 `bot_apply._shift_dates`）。
     """
     _, change = split_change(text)
-    if change is None or explicit_dates(change, today):
+    if change is None:
         return []
+    clauses = _shift_clauses(change)
+    blocked = set()  # 有明確日期的欄位
+    for clause in clauses:
+        for _, start, end in explicit_dates(clause, today):
+            field = _nearest_keyword(clause, start, end, before_only=False)
+            if field is None:
+                return []  # 明確日期不知道屬於哪個欄位：保守起見所有位移都不套
+            blocked.add(field)
     shifts = []
-    for m in RELATIVE_SHIFT.finditer(change):
-        days = int(SHIFT_NUMBERS.get(m.group(3)) or m.group(3))
-        if days:
-            shifts.append((SHIFT_TARGETS.get(m.group(1), ""), -days if m.group(2) in SHIFT_EARLIER else days))
+    for clause in clauses:
+        for m in SHIFT_VERB.finditer(clause):
+            days = int(SHIFT_NUMBERS.get(m.group(2)) or m.group(2))
+            if not days:
+                continue
+            target = _nearest_keyword(clause, m.start(), m.start(), before_only=True)
+            fields = [target] if target else ["pickup", "delivery"]
+            fields = [f for f in fields if f not in blocked]
+            if fields:
+                signed = -days if m.group(1) in SHIFT_EARLIER else days
+                shifts.append(("both" if len(fields) == 2 else fields[0], signed))
     return shifts
 
 

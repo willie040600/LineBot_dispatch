@@ -242,16 +242,21 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
     shifts = bot_ai.relative_date_shift(text, clock.today())  # 「提貨延後一天」：AI 不會算日期，用規則算
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
-        if not ai_jobs.finish_in(conn, job["id"], "異動中" if results else "異動：AI 沒讀出內容"):
+        # 日期位移是規則，不靠 AI 讀到什麼：AI 沒讀出內容、或讀到的比原單少，位移照樣套到每一張原單
+        if not ai_jobs.finish_in(conn, job["id"], "異動中" if results or shifts else "異動：AI 沒讀出內容"):
             return []  # 工作已被別條路徑結案，不重複套用
-        if not results:
+        if not results and not shifts:
             if waiting:
                 _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：AI 沒讀出內容")
             return []
         done: list[str] = []
         unchanged: list[str] = []
         skipped: list[str] = []
-        for order_id, x in zip(ids, results):  # zip 取較短的一邊：多的原單不動、多的結果忽略
+        lacking: list[str] = []
+        for index, order_id in enumerate(ids):
+            x = results[index] if index < len(results) else None  # 多的結果忽略；沒有結果的原單只可能套日期位移
+            if x is None and not shifts:
+                continue  # AI 沒讀到這一張、也沒有日期位移要套：不動
             order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
             if order is None:  # 排隊期間單被刪掉了
                 skipped.append(f"#{order_id}（找不到，沒動）")
@@ -259,14 +264,20 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
             if order["status"] == "cancelled":  # 排隊期間被取消了：不再改它
                 skipped.append(f"{order['order_no']}（已取消，沒動）")
                 continue
-            fix_asus_date(conn, x, job)
-            fields = order_fields(x, job)
-            data: dict[str, Any] = {
-                k: fields[k] for k in _CHANGE_FIELDS if k not in _QUANTITY_NUMBERS and fields[k] not in ("", None)}
-            if "quantity_text" in data:  # 貨量原文換了，件數／重量跟著重算（讀不出來就清空），護欄才不會拿舊數字比
-                data.update({k: fields[k] for k in _QUANTITY_NUMBERS})
-            data["missing_fields"] = fields["missing_fields"]
-            data.update(_shift_dates(order, shifts))  # 相對位移以單上目前的日期為底，蓋掉 AI 讀的日期
+            data: dict[str, Any] = {}
+            if x is not None:
+                fix_asus_date(conn, x, job)
+                fields = order_fields(x, job)
+                data = {k: fields[k] for k in _CHANGE_FIELDS
+                        if k not in _QUANTITY_NUMBERS and fields[k] not in ("", None)}
+                if "quantity_text" in data:  # 貨量原文換了，件數／重量跟著重算（讀不出來就清空），護欄才不會拿舊數字比
+                    data.update({k: fields[k] for k in _QUANTITY_NUMBERS})
+                data["missing_fields"] = fields["missing_fields"]
+            moved, no_base = _shift_dates(order, shifts)  # 相對位移以單上目前的日期為底，蓋掉 AI 讀的日期
+            data.update(moved)
+            lacking += [f"{order['order_no']}：單上沒有{label}，沒套用日期位移" for label in no_base]
+            if x is None and not data:
+                continue  # 位移沒有可以動的日期（單上沒填）：這張沒讀到內容的原單照舊不動
             if not service.order_field_changes(order, data):
                 # 異動讀完沒有任何欄位不一樣：不呼叫 update_order_in（它不管有沒有變動都會升版、記「更新為 vN」），
                 # 只留「沒有欄位變動」的紀錄，也不通知司機
@@ -276,7 +287,7 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
             service.update_order_in(conn, order_id, data, BOT_ACTOR)
             ai_stats.sync_original_after_change(conn, order, data)  # 異動是客戶改的，不算 AI 讀錯
             _audit_change(conn, order, data)
-            if needs_check(x.get("missing")):  # 異動加上了「請核對」：自動放行、還沒人核對的單退回待核對（同新建的單）
+            if x is not None and needs_check(x.get("missing")):  # 異動加上了「請核對」：自動放行、還沒人核對的單退回待核對
                 service.withdraw_auto_release_in(
                     conn, order_id, AUTO_RELEASE_ACTOR, BOT_ACTOR, "異動後有「請核對」的欄位，自動放行撤回，退回待核對")
             done.append(order["order_no"])
@@ -285,34 +296,43 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
         parts = ["已更新 " + "、".join(done)] if done else ["異動：沒有更新任何單"]
         if unchanged:
             parts.append("、".join(unchanged) + "（沒有欄位變動）")
-        parts += skipped
+        parts += skipped + lacking
         if len(results) > len(ids):
             parts.append(f"AI 多讀出 {len(results) - len(ids)} 筆，已忽略")
         elif len(results) < len(ids):
-            parts.append(f"AI 只讀出 {len(results)} 筆，其餘原單沒動")
+            parts.append(f"AI 只讀出 {len(results)} 筆，其餘原單" + ("只套用日期位移" if shifts else "沒動"))
         conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", ("；".join(parts), job["id"]))
         if waiting:
             _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：" + "；".join(parts))
     return outgoing
 
 
-def _shift_dates(order: dict[str, Any], shifts: list[tuple[str, int]]) -> dict[str, str]:
-    """相對位移（`bot_ai.relative_date_shift`）套到這張單「目前」的取貨、交貨日期 → 要寫的 {欄位: YYYY-MM-DD}。
+def _shift_dates(order: dict[str, Any], shifts: list[tuple[str, int]]) -> tuple[dict[str, str], list[str]]:
+    """相對位移（`bot_ai.relative_date_shift`）套到這張單「目前」的取貨、交貨日期 → (要寫的 {欄位: YYYY-MM-DD}, 沒有日期可動的欄位名稱)。
 
     放在這裡（不在 bot_ai）是因為底要用單上現在的日期：AI 讀出來的日期不可信（它不會算，也可能照原文寫），
-    而這裡拿得到單。沒寫是取貨還是交貨（對象是 ""）就兩個都動，單上沒有填的那個日期自然略過；
-    單上的日期空白或格式認不得就不動那一欄。一律是日曆天，不跳週末（跟華碩順延到下個工作日是兩回事）。
+    而這裡拿得到單。對象是 "both"（沒寫是取貨還是交貨）就兩個都動，單上沒有填的那個日期自然略過；
+    指名的日期（"pickup" 或 "delivery"）單上空白或格式認不得就不動、回報沒有日期可動（呼叫端寫進備註，不能悄悄沒做事）；
+    "both" 則是兩個都沒有日期才回報。一律是日曆天，不跳週末（跟華碩順延到下個工作日是兩回事）。
     """
-    fields_of = {"pickup": ("ship_date",), "delivery": ("delivery_date",), "": ("ship_date", "delivery_date")}
+    labels = {"ship_date": "取貨日期", "delivery_date": "交貨日期"}
+    fields_of = {"pickup": ("ship_date",), "delivery": ("delivery_date",), "both": ("ship_date", "delivery_date")}
     moved: dict[str, str] = {}
+    no_base: list[str] = []
     for target, days in shifts:
+        done_any = False
         for field in fields_of[target]:
             try:
                 base = date.fromisoformat(str(order.get(field) or "").strip())
             except ValueError:
+                if target != "both" and labels[field] not in no_base:
+                    no_base.append(labels[field])
                 continue
             moved[field] = (base + timedelta(days=days)).isoformat()
-    return moved
+            done_any = True
+        if target == "both" and not done_any and "日期" not in no_base:
+            no_base.append("日期")
+    return moved, no_base
 
 
 # ---------------------------------------------------------------- 等原訊息讀完才處理的【取消】【異動】

@@ -771,6 +771,91 @@ def test_relative_shift_with_time_or_date_after_the_keyword_moves_only_that_date
     assert after["ship_date"] == "2026-12-05" and after["delivery_date"] == "2026-12-08"
 
 
+def test_relative_shift_with_a_word_between_keyword_and_verb_never_moves_the_other_date(bot_db, monkeypatch):
+    # 「交貨要延後一天」：動的是交貨。單上沒有交貨日期時什麼都不能動（以前會悄悄把取貨日期延後），並在備註說明
+    fake_ai(monkeypatch, [live_read()])
+    order = live_order()
+
+    reply("e-change", "【異動】交貨要延後一天")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-04" and after["version"] == order["version"]
+    assert "單上沒有交貨日期" in jobs()[0]["result_note"]
+
+    # 單上有交貨日期：只動交貨
+    fake_ai(monkeypatch, [live_read(delivery_date="2026/12/08")])
+    [other] = make_orders(1, msg_id="m-other", customer="銀河電子", ship_date="2026-12-04", delivery_date="2026-12-08",
+                          origin="桃園市龜山區文化一路 100 號", destination="新竹科學園區力行路 8 號",
+                          pickup_time="9:00", delivery_time="下班前", quantity_text="8 件", stated_pieces=8,
+                          source_text=LIVE_ORIGINAL)
+    reply("e-change-2", "【異動】交貨再延後一天", quoted="m-other")
+    run_jobs()
+    after = get_order(other["id"])
+    assert after["delivery_date"] == "2026-12-09" and after["ship_date"] == "2026-12-04"
+
+
+def test_explicit_date_for_one_field_still_lets_the_other_field_shift(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [live_read(delivery_date="2026/12/08")])
+    order = live_order(delivery_date="2026-12-06")
+
+    with clock.at("2026-12-03T10:00:00"):
+        reply("e-change", "【異動】提貨延後一天，交貨改 12/8")
+        run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-05"  # 提貨照位移（底是單上的 12/4）
+    assert after["delivery_date"] == "2026-12-08"  # 交貨用明確的日期，不再位移
+
+
+def test_relative_shift_is_applied_even_when_the_ai_reads_nothing(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result()])  # AI 什麼都沒讀出來：位移是規則，不靠 AI
+    order = live_order()
+
+    reply("e-change", "【異動】提貨延後一天")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["ship_date"] == "2026-12-05" and after["version"] == order["version"] + 1
+    [job] = jobs()
+    assert job["status"] == "done" and "已更新" in job["result_note"] and order["order_no"] in job["result_note"]
+    assert "AI 只讀出 0 筆" in job["result_note"]
+    assert any(a["action"] == "line_change" for a in audits(order["id"]))
+
+
+def test_relative_shift_reaches_orders_the_ai_did_not_read(bot_db, monkeypatch):
+    # 一則訊息建了兩張單、AI 只讀出一筆：沒讀到的那張照樣套日期位移（其他欄位不碰）
+    fake_ai(monkeypatch, [live_read()])
+    first, second = make_orders(
+        2, customer="銀河電子", origin="桃園市龜山區文化一路 100 號", destination="新竹科學園區力行路 8 號",
+        ship_date="2026-12-04", pickup_time="9:00", delivery_time="下班前", quantity_text="8 件", stated_pieces=8,
+        source_text=LIVE_ORIGINAL)
+    before_second = get_order(second["id"])
+
+    reply("e-change", "【異動】提貨延後一天")
+    run_jobs()
+
+    assert get_order(first["id"])["ship_date"] == "2026-12-05"
+    after = get_order(second["id"])
+    assert after["ship_date"] == "2026-12-05" and after["version"] == before_second["version"] + 1
+    assert after["customer"] == before_second["customer"] and after["missing_fields"] == before_second["missing_fields"]
+    note = jobs()[0]["result_note"]
+    assert first["order_no"] in note and second["order_no"] in note and "AI 只讀出 1 筆" in note
+
+
+def test_relative_shift_without_ai_result_for_the_extra_order_is_skipped_without_a_shift(bot_db, monkeypatch):
+    # 沒有位移要套：AI 沒讀到的那張照舊不動（不升版、不留紀錄）
+    fake_ai(monkeypatch, [live_read(delivery_time="15:00前")])
+    first, second = make_orders(2, customer="銀河電子", ship_date="2026-12-04", source_text=LIVE_ORIGINAL)
+    before_second = get_order(second["id"])
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+
+    assert get_order(second["id"]) == before_second
+    assert "其餘原單沒動" in jobs()[0]["result_note"]
+
+
 def test_relative_shift_is_plain_calendar_days_not_workdays(bot_db, monkeypatch):
     # 12/4 是週五：延後一天是週六 12/5，不是下個工作日
     fake_ai(monkeypatch, [live_read()])

@@ -259,17 +259,81 @@ def test_relative_date_shift_is_read_from_the_change_part():
     assert shift(change("【異動】交貨時間提前一天"), TODAY) == [("delivery", -1)]
     assert shift(change("【異動】出車日期延後 2 天"), TODAY) == [("pickup", 2)]
     # 沒有關鍵字：兩個日期都要動（交給呼叫端看單上有哪些日期）
-    assert shift(change("【異動】延後一天"), TODAY) == [("", 1)]
+    assert shift(change("【異動】延後一天"), TODAY) == [("both", 1)]
     # 一句話兩個位移
     assert shift(change("【異動】提貨延後一天，交貨延後兩天"), TODAY) == [("pickup", 1), ("delivery", 2)]
     # 沒有位移的字、或位移的不是「天」：不動
     assert shift(change("【異動】交貨時間改 15:00前"), TODAY) == []
     assert shift(change("【異動】提貨延後 30 分鐘"), TODAY) == []
-    # 異動內容寫了明確的月/日：以那個日期為準，不再套相對位移
-    assert shift(change("【異動】提貨改 12/8，延後一天"), TODAY) == []
+    # 異動內容寫了明確的月/日：那個日期（和它同一句的關鍵字）以明確日期為準，不再套相對位移；沒有關鍵字的日期全部不套
+    assert shift(change("【異動】改 12/8，延後一天"), TODAY) == []
+    assert shift(change("【異動】提貨改 12/8，提貨延後一天"), TODAY) == []
     # 只看異動內容：原文裡的「延後一天」不算；不是異動工作（沒有標題）也不算
     assert shift(change_text("備註：取貨延後一天", "【異動】交貨時間改 15:00前"), TODAY) == []
     assert shift("【異動】提貨延後一天", TODAY) == []
+
+
+def test_explicit_dates_skip_cargo_quantities_written_with_a_slash():
+    # 貨量的「1/2 板」不是 1 月 2 日（以前會被當成日期，所以位移被擋掉）；「12/5前」這種日期照舊是日期
+    assert bot_ai.explicit_dates("貨量改 1/2 板", TODAY) == []
+    assert bot_ai.explicit_dates("貨量 3/4 噸", TODAY) == []
+    assert [d for d, _, _ in bot_ai.explicit_dates("12/5前交貨", TODAY)] == [date(2026, 12, 5)]
+    assert [d for d, _, _ in bot_ai.explicit_dates("12/5 取貨", TODAY)] == [date(2026, 12, 5)]
+
+
+def test_relative_date_shift_finds_the_keyword_in_the_same_clause():
+    shift = bot_ai.relative_date_shift
+
+    def change(text):
+        return change_text("明天 12/4 客戶：銀河電子 取貨：桃園市龜山區文化一路 100 號 9:00", text)
+
+    # 關鍵字不一定緊貼在動詞前面：同一句（不跨 ，。；、 換行）、動詞前 8 個字內找
+    assert shift(change("【異動】交貨日延後一天"), TODAY) == [("delivery", 1)]
+    assert shift(change("【異動】交貨要延後一天"), TODAY) == [("delivery", 1)]
+    assert shift(change("【異動】交貨再延後兩天"), TODAY) == [("delivery", 2)]
+    assert shift(change("【異動】交貨的時間延後一天"), TODAY) == [("delivery", 1)]
+    assert shift(change("【異動】提貨改延後一天"), TODAY) == [("pickup", 1)]
+    # 8 個字是關鍵字起算：剛好在範圍內找得到，再多一個字就找不到（當作沒寫關鍵字）
+    assert shift(change("【異動】交貨甲乙丙丁戊己延後一天"), TODAY) == [("delivery", 1)]
+    assert shift(change("【異動】交貨甲乙丙丁戊己庚延後一天"), TODAY) == [("both", 1)]
+    # 不跨標點、換行：關鍵字在上一句，這一句就沒有關鍵字
+    for separator in ("，", ",", "。", "；", ";", "、", "\n"):
+        assert shift(change(f"【異動】交貨{separator}延後一天"), TODAY) == [("both", 1)], repr(separator)
+    # 一句裡有提貨也有交貨：取離動詞最近的
+    assert shift(change("【異動】提貨交貨延後一天"), TODAY) == [("delivery", 1)]
+    assert shift(change("【異動】交貨提貨延後一天"), TODAY) == [("pickup", 1)]
+    # 中文數字到十，「延」單獨也是往後
+    assert shift(change("【異動】提貨延後六天"), TODAY) == [("pickup", 6)]
+    assert shift(change("【異動】提貨延後十天"), TODAY) == [("pickup", 10)]
+    assert shift(change("【異動】交貨提前九日"), TODAY) == [("delivery", -9)]
+    assert shift(change("【異動】提貨延一天"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】延兩天"), TODAY) == [("both", 2)]
+
+
+def test_explicit_date_blocks_the_shift_only_for_the_field_it_belongs_to():
+    shift = bot_ai.relative_date_shift
+
+    def change(text):
+        return change_text("明天 12/4 客戶：銀河電子 取貨：桃園市龜山區文化一路 100 號 9:00", text)
+
+    # 同一句裡的關鍵字決定明確日期屬於哪一個：交貨改 12/8 → 交貨不位移，提貨照位移
+    assert shift(change("【異動】提貨延後一天，交貨改 12/8"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】交貨改 12/8，提貨延後一天"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】提貨改 12/8，交貨延後一天"), TODAY) == [("delivery", 1)]
+    # 日期在關鍵字前面也算（同一句裡離日期最近的關鍵字）
+    assert shift(change("【異動】12/8 交貨，提貨延後一天"), TODAY) == [("pickup", 1)]
+    # 沒寫關鍵字的位移，只避開被明確日期管住的那一個
+    assert shift(change("【異動】提貨改 12/8，延後一天"), TODAY) == [("delivery", 1)]
+    # 明確日期的那一句沒有關鍵字：所有位移都不套（同以前）
+    assert shift(change("【異動】改 12/8，提貨延後一天"), TODAY) == []
+    assert shift(change("【異動】提貨延後一天，改 12/8"), TODAY) == []
+    # 貨量的「1/2 板」不是日期（沿用貨量單位的例外）
+    assert shift(change("【異動】貨量改 1/2 板，提貨延後一天"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】提貨延後一天 貨量 1/2 板"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】提貨延後一天，貨量改 1.5 箱"), TODAY) == [("pickup", 1)]
+    # 但「12/5前」這種日期照舊是日期
+    assert shift(change("【異動】提貨延後一天，交貨 12/5前"), TODAY) == [("pickup", 1)]
+    assert shift(change("【異動】改 12/5前，提貨延後一天"), TODAY) == []
 
 
 # ---------- 時間欄只收時間 ----------

@@ -11,7 +11,7 @@ from conftest import GROUP, USER, fake_ai, set_role, set_setting, text_event
 
 ORIGINAL_MSG = "客戶：測試光電\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n貨量：4 件／9,495 KG"
 CHANGE_TEXT = "【異動】交貨時間改 15:00前"
-CHANGE_TEXT_TWO = "【異動】第一張交貨時間改 15:00前，第二張改 16:00前"
+CHANGE_TEXT_TWO = "【異動】測試光電 A 交貨時間改 15:00前，測試光電 B 改 16:00前"  # 好幾張原單：依客戶對單
 BOSS = "Uboss-1"
 
 
@@ -214,10 +214,10 @@ def test_asus_change_that_moves_the_date_is_applied(isolated_db, monkeypatch):
 def test_asus_group_change_no_reply(isolated_db, monkeypatch):
     """華碩群的【取消】與【異動】都不回覆（華碩群只有機器人和調度，不吵）。"""
     set_role(GROUP, "華碩")
-    fake_ai(monkeypatch, [ai_result(ai_order(delivery_place="測試丁倉"))])
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電 A", delivery_place="測試丁倉"))])
     [first, second] = make_orders(2, role="華碩")
 
-    reply("e-change", "【異動】交貨改測試丁倉")
+    reply("e-change", "【異動】測試光電 A 交貨改測試丁倉")
     run_jobs()
     assert get_order(first["id"])["destination"] == "測試丁倉"
 
@@ -525,27 +525,30 @@ def test_change_enqueues_job_and_replies(bot_db, monkeypatch):
 
 
 def test_change_updates_only_read_fields(bot_db, monkeypatch):
-    """Review Focus 4：AI 只回一筆、而且只有 delivery_time 有值 → 第一張只改這個欄位，第二張完全不動。"""
-    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"))])
-    first, second = make_orders(2)
-    second_before = get_order(second["id"])
-    second_audits = len(audits(second["id"]))
+    """Review Focus 4：AI 只回一筆（第二張的客戶）、而且只有交貨時間是新的 → 第二張只改這個欄位，第一張完全不動、不報錯。
 
-    reply("e-change", CHANGE_TEXT)
+    以前按位置套用，這一筆會蓋到第一張（final review Important 1）；現在依客戶對到第二張。"""
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電 B", delivery_time="15:00前"))])
+    first, second = make_orders(2)
+    first_before = get_order(first["id"])
+    first_audits = len(audits(first["id"]))
+
+    reply("e-change", "【異動】測試光電 B 交貨時間改 15:00前")
     run_jobs()
 
-    changed = get_order(first["id"])
-    expected = {**first, "version": first["version"] + 1, "delivery_time": "15:00前"}
+    changed = get_order(second["id"])
+    expected = {**second, "version": second["version"] + 1, "delivery_time": "15:00前"}
     for field in ("customer", "origin", "destination", "ship_date", "pickup_time", "delivery_date",
                   "quantity_text", "stated_pieces", "stated_weight", "note", "urgent", "fleet_type"):
         assert changed[field] == expected[field], field
-    assert changed["delivery_time"] == "15:00前" and changed["version"] == first["version"] + 1
+    assert changed["delivery_time"] == "15:00前" and changed["version"] == second["version"] + 1
 
-    assert get_order(second["id"]) == second_before  # 整列都一樣，連 updated_at、version 也沒動
-    assert len(audits(second["id"])) == second_audits
-    assert jobs()[0]["status"] == "done"
-    assert first["order_no"] in jobs()[0]["result_note"] and second["order_no"] not in jobs()[0]["result_note"]
-    log = [a for a in audits(first["id"]) if a["actor"] == "LINE 機器人" and a["action"] == "line_change"]
+    assert get_order(first["id"]) == first_before  # 整列都一樣，連 updated_at、version 也沒動
+    assert len(audits(first["id"])) == first_audits
+    [job] = jobs()
+    assert job["status"] == "done" and event_row("e-change")["status"] == "auto"  # 不報錯、不進收件匣
+    assert job["result_note"].startswith(f"已更新 {second['order_no']}")
+    log = [a for a in audits(second["id"]) if a["actor"] == "LINE 機器人" and a["action"] == "line_change"]
     assert len(log) == 1 and "交貨時間" in log[0]["detail"] and "15:00前" in log[0]["detail"]
 
 
@@ -823,37 +826,18 @@ def test_relative_shift_is_applied_even_when_the_ai_reads_nothing(bot_db, monkey
     assert any(a["action"] == "line_change" for a in audits(order["id"]))
 
 
-def test_relative_shift_reaches_orders_the_ai_did_not_read(bot_db, monkeypatch):
-    # 一則訊息建了兩張單、AI 只讀出一筆：沒讀到的那張照樣套日期位移（其他欄位不碰）
-    fake_ai(monkeypatch, [live_read()])
-    first, second = make_orders(
-        2, customer="銀河電子", origin="桃園市龜山區文化一路 100 號", destination="新竹科學園區力行路 8 號",
-        ship_date="2026-12-04", pickup_time="9:00", delivery_time="下班前", quantity_text="8 件", stated_pieces=8,
-        source_text=LIVE_ORIGINAL)
-    before_second = get_order(second["id"])
-
-    reply("e-change", "【異動】提貨延後一天")
-    run_jobs()
-
-    assert get_order(first["id"])["ship_date"] == "2026-12-05"
-    after = get_order(second["id"])
-    assert after["ship_date"] == "2026-12-05" and after["version"] == before_second["version"] + 1
-    assert after["customer"] == before_second["customer"] and after["missing_fields"] == before_second["missing_fields"]
-    note = jobs()[0]["result_note"]
-    assert first["order_no"] in note and second["order_no"] in note and "AI 只讀出 1 筆" in note
-
-
 def test_relative_shift_without_ai_result_for_the_extra_order_is_skipped_without_a_shift(bot_db, monkeypatch):
     # 沒有位移要套：AI 沒讀到的那張照舊不動（不升版、不留紀錄）
-    fake_ai(monkeypatch, [live_read(delivery_time="15:00前")])
-    first, second = make_orders(2, customer="銀河電子", ship_date="2026-12-04", source_text=LIVE_ORIGINAL)
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電 A", delivery_time="15:00前"))])
+    first, second = make_orders(2, ship_date="2026-12-04", source_text=LIVE_ORIGINAL)
     before_second = get_order(second["id"])
 
     reply("e-change", CHANGE_TEXT)
     run_jobs()
 
+    assert get_order(first["id"])["delivery_time"] == "15:00前"
     assert get_order(second["id"]) == before_second
-    assert "其餘原單沒動" in jobs()[0]["result_note"]
+    assert f"{second['order_no']} 沒有對到異動，沒動" in jobs()[0]["result_note"]
 
 
 def test_a_request_to_notify_a_day_earlier_does_not_move_the_dates(bot_db, monkeypatch):
@@ -1051,7 +1035,8 @@ def test_change_extra_results_are_ignored(bot_db, monkeypatch):
 
 
 def test_change_skips_order_cancelled_in_the_meantime(bot_db, monkeypatch):
-    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"), ai_order(delivery_time="16:00前"))])
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電 A", delivery_time="15:00前"),
+                                    ai_order(customer="測試光電 B", delivery_time="16:00前"))])
     first, second = make_orders(2)
 
     reply("e-change", CHANGE_TEXT_TWO)  # 先排好工作
@@ -1060,7 +1045,7 @@ def test_change_skips_order_cancelled_in_the_meantime(bot_db, monkeypatch):
     run_jobs()
 
     assert get_order(first["id"])["delivery_time"] == ""  # 取消的單不再被改
-    assert get_order(second["id"])["delivery_time"] == "16:00前"  # 第 i 筆結果仍對第 i 張原單
+    assert get_order(second["id"])["delivery_time"] == "16:00前"  # 依客戶對到第二張
 
 
 def test_change_applies_asus_date_shift(isolated_db, monkeypatch):
@@ -1155,7 +1140,8 @@ def test_change_without_quantity_keeps_pieces_and_weight(bot_db, monkeypatch):
 
 
 def test_change_names_missing_order_in_result_note(bot_db, monkeypatch):
-    fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"), ai_order(delivery_time="16:00前"))])
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電 A", delivery_time="15:00前"),
+                                    ai_order(customer="測試光電 B", delivery_time="16:00前"))])
     first, second = make_orders(2)
     reply("e-change", CHANGE_TEXT_TWO)  # 先排好工作
     with db.transaction() as conn:  # 排隊期間第二張單被刪掉了
@@ -1166,6 +1152,129 @@ def test_change_names_missing_order_in_result_note(bot_db, monkeypatch):
     assert get_order(first["id"])["delivery_time"] == "15:00前"
     note = jobs()[0]["result_note"]
     assert first["order_no"] in note and f"#{second['id']}（找不到，沒動）" in note
+
+
+# ---------------------------------------------------------------- 一則訊息建了好幾張單：依客戶對單（final review Important 1）
+def asus_excel_orders() -> tuple[dict, dict]:
+    """華碩 Excel 建的兩張單（原文只有檔名，AI 只看得到異動那一句）。"""
+    from app import asus_excel
+
+    day = clock.today().isoformat()
+    trips = [{"customer": "測試經銷甲", "date": day, "places": ["測試甲地"], "volume": 1.0, "count": 3},
+             {"customer": "測試經銷乙", "date": day, "places": ["測試乙地"], "volume": 2.0, "count": 5}]
+    with db.transaction() as conn:
+        asus_excel.upsert_orders(conn, trips, "m-xlsx", "測試華碩出貨.xlsx")
+    first, second = all_orders()
+    return first, second
+
+
+def test_change_on_excel_orders_goes_to_the_order_with_the_same_customer(isolated_db, monkeypatch):
+    """探測重現：AI 只讀出異動的那一趟（乙），以前按位置套到第一張（甲被改成乙），現在依客戶對到第二張。"""
+    set_role(GROUP, "華碩")
+    set_setting("提醒對象ID", BOSS)
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試經銷乙", quantity="2 張"))])
+    first, second = asus_excel_orders()
+
+    reply("e-change", "【異動】測試經銷乙改 2 張", quoted="m-xlsx")
+    run_jobs()
+
+    assert get_order(first["id"]) == first  # 甲那一趟完全沒動
+    after = get_order(second["id"])
+    assert after["customer"] == "測試經銷乙" and after["quantity_text"] == "2 張"
+    assert after["version"] == second["version"] + 1
+    assert event_row("e-change")["status"] == "auto"
+    assert [m for m in outbox() if m["kind"] == "push"] == []
+
+
+def test_change_result_matched_by_customer_ignores_spaces(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電  B", delivery_time="15:00前"))])
+    first, second = make_orders(2)  # 客戶是「測試光電 A」「測試光電 B」
+
+    reply("e-change", "【異動】測試光電  B 交貨時間改 15:00前")
+    run_jobs()
+
+    assert get_order(first["id"])["delivery_time"] == ""
+    assert get_order(second["id"])["delivery_time"] == "15:00前"
+
+
+def test_change_result_matched_by_a_unique_customer_word(bot_db, monkeypatch):
+    # 名稱不完全一樣，但「測試貿易」只出現在第二張單：照派車配對的「確定」規則對到它
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試貿易竹北廠", delivery_time="15:00前"))])
+    first = make_orders(1, customer="測試光電")[0]  # 兩張單都記同一則原訊息（make_orders 預設 m-orig）
+    second = make_orders(1, customer="測試貿易")[0]
+
+    reply("e-change", "【異動】測試貿易竹北廠交貨時間改 15:00前")
+    run_jobs()
+
+    assert get_order(first["id"])["delivery_time"] == ""
+    assert get_order(second["id"])["delivery_time"] == "15:00前"
+
+
+def test_change_result_that_matches_no_order_is_parked_in_the_inbox(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試別家", delivery_time="15:00前"))])
+    first, second = make_orders(2)
+    before = [get_order(first["id"]), get_order(second["id"])]
+
+    reply("e-change", "【異動】測試別家交貨時間改 15:00前")
+    run_jobs()
+
+    assert [get_order(first["id"]), get_order(second["id"])] == before  # 對不到就不套用
+    row = event_row("e-change")
+    assert row["status"] == "pending" and "測試別家" in row["note"] and "收件匣" in row["note"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert push["target"] == BOSS and "【異動】" in push["text"] and "收件匣" in push["text"]
+    [job] = jobs()
+    assert job["status"] == "done" and "測試別家" in job["result_note"]
+
+
+def test_change_result_that_matches_two_orders_is_parked_in_the_inbox(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電", delivery_time="15:00前"))])
+    first, second = make_orders(2, customer="測試光電")  # 同一家兩趟：分不出是哪一趟
+    before = [get_order(first["id"]), get_order(second["id"])]
+
+    reply("e-change", "【異動】測試光電交貨時間改 15:00前")
+    run_jobs()
+
+    assert [get_order(first["id"]), get_order(second["id"])] == before
+    assert event_row("e-change")["status"] == "pending"
+    assert len([m for m in outbox() if m["kind"] == "push"]) == 1
+
+
+def test_change_applies_the_matched_result_and_parks_the_rest(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電 B", delivery_time="15:00前"),
+                                    ai_order(customer="測試別家", delivery_time="16:00前"))])
+    first, second = make_orders(2)
+
+    reply("e-change", "【異動】測試光電 B 交貨時間改 15:00前，測試別家改 16:00前")
+    run_jobs()
+
+    assert get_order(first["id"])["delivery_time"] == ""
+    assert get_order(second["id"])["delivery_time"] == "15:00前"
+    assert event_row("e-change")["status"] == "pending"
+    note = jobs()[0]["result_note"]
+    assert second["order_no"] in note and "測試別家" in note
+
+
+def test_relative_shift_in_a_multi_order_change_moves_only_the_matched_order(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電 B", pickup_date="2026/12/10"))])
+    first, second = make_orders(2)  # 取貨日都是 12/10
+
+    reply("e-change", "【異動】測試光電 B 提貨延後一天")
+    run_jobs()
+
+    assert get_order(first["id"])["ship_date"] == "2026-12-10"
+    assert get_order(second["id"])["ship_date"] == "2026-12-11"
+
+
+def test_relative_shift_in_a_multi_order_change_without_a_match_moves_nothing(bot_db, monkeypatch):
+    fake_ai(monkeypatch, [ai_result()])  # AI 什麼都沒讀出來：好幾張原單時不知道要動哪一張
+    first, second = make_orders(2)
+    before = [get_order(first["id"]), get_order(second["id"])]
+
+    reply("e-change", "【異動】提貨延後一天")
+    run_jobs()
+
+    assert [get_order(first["id"]), get_order(second["id"])] == before
 
 
 # ---------------------------------------------------------------- service.update_order_in

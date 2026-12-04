@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import Counter
 from datetime import date, timedelta
 from typing import Any
 
@@ -223,9 +224,11 @@ def _job_order_ids(job: dict[str, Any]) -> list[int]:
 
 
 def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
-    """【異動】：AI 讀「原文＋異動內容」，第 i 筆結果對到第 i 張原單，只覆蓋有值的欄位，版本號 +1。
+    """【異動】：AI 讀「原文＋異動內容」，把結果套到原單，只覆蓋有值的欄位，版本號 +1。
 
-    結果比原單少，多出來的原單不動；結果比原單多，多的忽略。用 `update_order_in` 直接寫（不比對版本）：
+    原單只有一張：第一筆結果就是它（多的忽略）。原單有好幾張：每筆結果依客戶對到原單（`match_results`），
+    只套用對得到、而且只對到一張的；對不到或分不出來的那幾筆不套用，事件放進收件匣並通知提醒對象（`_park_unmatched`）。
+    用 `update_order_in` 直接寫（不比對版本）：
     同事若正在看板上改同一張單，他用舊版本存檔時會吃到版本衝突（看板既有的處理），機器人這邊不會被擋。
 
     `order_ids` 空白代表排隊時原訊息還在讀單、單還沒建好（【取消】也是這樣排進來）：輪到時才找原單（`_handle_waiting_change_job`）。
@@ -242,25 +245,27 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
     shifts = bot_ai.relative_date_shift(text, clock.today())  # 「提貨延後一天」：AI 不會算日期，用規則算
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
-        # 日期位移是規則，不靠 AI 讀到什麼：AI 沒讀出內容、或讀到的比原單少，位移照樣套到每一張原單
+        # 日期位移是規則，不靠 AI 讀到什麼：只有一張原單時，AI 沒讀出內容位移照樣套；
+        # 好幾張原單時只套到對得到 AI 結果的那幾張（不知道是哪一張就不能亂動）
         if not ai_jobs.finish_in(conn, job["id"], "異動中" if results or shifts else "異動：AI 沒讀出內容"):
             return []  # 工作已被別條路徑結案，不重複套用
         if not results and not shifts:
             if waiting:
                 _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：AI 沒讀出內容")
             return []
+        rows = {order_id: db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,)) for order_id in ids}
+        skipped = [f"#{order_id}（找不到，沒動）" for order_id, row in rows.items() if row is None]  # 排隊期間單被刪掉了
+        found = [row for row in rows.values() if row is not None]
+        unmatched: list[dict[str, Any]] = []
+        if len(ids) == 1:
+            pairs = [(row, results[0] if results else None) for row in found]  # 多的結果忽略
+        else:
+            pairs, unmatched = match_results(found, results)
         done: list[str] = []
         unchanged: list[str] = []
-        skipped: list[str] = []
         lacking: list[str] = []
-        for index, order_id in enumerate(ids):
-            x = results[index] if index < len(results) else None  # 多的結果忽略；沒有結果的原單只可能套日期位移
-            if x is None and not shifts:
-                continue  # AI 沒讀到這一張、也沒有日期位移要套：不動
-            order = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
-            if order is None:  # 排隊期間單被刪掉了
-                skipped.append(f"#{order_id}（找不到，沒動）")
-                continue
+        for order, x in pairs:
+            order_id = order["id"]
             if order["status"] == "cancelled":  # 排隊期間被取消了：不再改它
                 skipped.append(f"{order['order_no']}（已取消，沒動）")
                 continue
@@ -297,14 +302,81 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
         if unchanged:
             parts.append("、".join(unchanged) + "（沒有欄位變動）")
         parts += skipped + lacking
-        if len(results) > len(ids):
-            parts.append(f"AI 多讀出 {len(results) - len(ids)} 筆，已忽略")
-        elif len(results) < len(ids):
-            parts.append(f"AI 只讀出 {len(results)} 筆，其餘原單" + ("只套用日期位移" if shifts else "沒動"))
-        conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", ("；".join(parts), job["id"]))
+        if len(ids) == 1:
+            if len(results) > 1:
+                parts.append(f"AI 多讀出 {len(results) - 1} 筆，已忽略")
+            elif not results:
+                parts.append("AI 只讀出 0 筆，其餘原單" + ("只套用日期位移" if shifts else "沒動"))
+        else:
+            matched_ids = {order["id"] for order, _ in pairs}
+            if untouched := [row["order_no"] for row in found if row["id"] not in matched_ids]:
+                parts.append("、".join(untouched) + " 沒有對到異動，沒動")
+            if unmatched:
+                parts.append("對不到原單、沒有套用：" + "、".join(f"「{_result_label(x)}」" for x in unmatched))
+        note = "；".join(parts)
+        conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", (note, job["id"]))
         if waiting:
-            _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：" + "；".join(parts))
+            _set_waiting_result(conn, job["event_id"], "異動（原訊息讀完後才套用）：" + note)
+        if unmatched:  # 放在 _set_waiting_result 後面：它會把 pending 的事件改回 auto
+            outgoing += _park_unmatched(conn, job, unmatched, note)
     return outgoing
+
+
+def _norm_customer(value: Any) -> str:
+    """比對客戶用：去掉前後和中間所有的空白（半形、全形）。"""
+    return "".join(str(value or "").split())
+
+
+def _result_label(x: dict[str, Any]) -> str:
+    return str(x.get("customer") or "").strip() or "沒寫客戶"
+
+
+def match_results(
+    orders: list[dict[str, Any]], results: list[dict[str, Any]]
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[dict[str, Any]]]:
+    """好幾張原單時，AI 讀出的每一筆依客戶對到原單 → (對到的 (原單, 結果)，依原單順序；對不到或分不出來的結果)。
+
+    先比客戶名稱（去掉空白後完全一樣）；一張都沒有，再用派車配對的「確定」規則（`bot_ai.candidates` 的 sure：
+    結果的客戶名稱裡有某張單獨有的三個字以上名稱），但不能搶走名稱完全一樣的那一筆已經對到的單。
+    名稱一樣的有好幾張、確定規則對到不只一張、或兩筆結果對到同一張單，都算分不出來，不套用
+    （寧可請人看，也不要改錯單：華碩 Excel 的單原文只有檔名，AI 多半只讀得出異動的那一趟，按位置套會改到第一張）。
+    """
+    shown = [{"id": str(o["id"]), "customer": o["customer"]} for o in orders]
+    exact = [[o for o in orders if key and _norm_customer(o["customer"]) == key]
+             for key in (_norm_customer(x.get("customer")) for x in results)]
+    claimed = {same[0]["id"] for same in exact if len(same) == 1}
+    picked: list[dict[str, Any] | None] = []
+    for x, same in zip(results, exact):
+        if not same and _norm_customer(x.get("customer")):
+            _, sure = bot_ai.candidates(str(x.get("customer") or ""), shown, limit=len(shown))
+            same = [o for o in orders if str(o["id"]) in sure]
+            if len(same) == 1 and same[0]["id"] in claimed:
+                same = []
+        picked.append(same[0] if len(same) == 1 else None)
+    hits = Counter(o["id"] for o in picked if o is not None)
+    matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    unmatched: list[dict[str, Any]] = []
+    for x, order in zip(results, picked):
+        if order is not None and hits[order["id"]] == 1:
+            matched.append((order, x))
+        else:
+            unmatched.append(x)
+    position = {o["id"]: i for i, o in enumerate(orders)}
+    matched.sort(key=lambda pair: position[pair[0]["id"]])
+    return matched, unmatched
+
+
+def _park_unmatched(
+    conn: sqlite3.Connection, job: dict[str, Any], unmatched: list[dict[str, Any]], note: str
+) -> list[Outgoing]:
+    """AI 讀出的結果有幾筆對不到原單（或對到不只一張）：那幾筆沒套用，事件放進收件匣（pending）並通知提醒對象，
+    跟找不到原單時一樣（`_park_in_inbox`）。人已經處理過（轉單、忽略…）的事件不再翻回收件匣。"""
+    names = "、".join(f"「{_result_label(x)}」" for x in unmatched)
+    conn.execute(
+        "UPDATE line_events SET status = 'pending', note = ? WHERE event_id = ? AND status IN ('auto', 'pending')",
+        (f"異動：{note}；已放進收件匣請人工處理", job["event_id"]))
+    return [Outgoing("notify", f"回覆原訊息寫的【異動】有 {len(unmatched)} 筆沒有套用：AI 讀出的 {names} "
+                               "對不到是哪一張原單（或對到不只一張）。請到收件匣處理")]
 
 
 def _shift_dates(order: dict[str, Any], shifts: list[tuple[str, int]]) -> tuple[dict[str, str], list[str]]:

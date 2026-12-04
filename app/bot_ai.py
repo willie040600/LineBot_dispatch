@@ -415,6 +415,8 @@ def fix_time(value, text):
     if not (m or w or TIME_PART.search(value)) and (looks_like_date(value) or LABEL_ONLY.fullmatch(value.strip())):
         return ""
     if w and not m:  # 「上午」這類：一律回原文抄整句，例如「盡量上午到貨」
+        if TIME_PART.search(value) and in_text(value, text):
+            return value  # 「下午 3 點前」：時段後面有「幾點」，原文有就照抄，不能只剩「下午」
         found = re.search(r"(盡量)?" + w.group(0) + r"(到貨|送達|送到|前)?", text)
         return found.group(0) if found else ""
     if in_text(value, text):

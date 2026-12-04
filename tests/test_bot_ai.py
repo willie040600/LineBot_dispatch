@@ -39,6 +39,16 @@ def test_fix_time_keeps_time_in_text_and_period_phrase():
     assert bot_ai.fix_time("", "任何文字") == ""
 
 
+def test_fix_time_keeps_period_with_hour():
+    # 「下午 3 點前」：時段字後面有「幾點」，原文有就照抄，不能只剩「下午」（【異動】改成「下午 4 點」才看得出來有變）
+    text = "交貨：新北市五股區五工路 50 號，下午 3 點前"
+    assert bot_ai.fix_time("下午 3 點前", text) == "下午 3 點前"
+    change = text + bot_ai.CHANGE_HEADER + "【異動】交貨時間改下午 4 點"
+    assert bot_ai.fix_time("下午 4 點", change) == "下午 4 點"
+    # 原文沒有這個「幾點」：照舊回原文的時段字
+    assert bot_ai.fix_time("下午 5 點", text) == "下午"
+
+
 def test_clean_orders_urgent_only_from_text():
     result = bot_ai.clean_orders({"orders": [order(urgent=True)]}, "提貨 12/05 範例路100號", "專車")
     assert result["orders"][0]["urgent"] is False

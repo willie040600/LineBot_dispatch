@@ -192,6 +192,17 @@ def test_date_cell_formats(cell, expected):
     assert trip["date"] == expected
 
 
+@pytest.mark.parametrize("cell, today, expected", [
+    ("1/2", date(2026, 12, 28), "2027-01-02"),  # 12 月底收到隔年 1 月的單：不能變成去年（final review Minor 2）
+    ("12/10", date(2026, 12, 3), "2026-12-10"),
+    ("2026/1/2", date(2026, 12, 28), "2026-01-02"),  # 寫了年份就照寫的
+])
+def test_date_cell_without_year_uses_the_shared_year_rule(cell, today, expected):
+    data = xlsx([["北辰電腦", cell, "台北", 1]])
+    [trip] = asus_excel.read_trips(data, COLS, today, False)
+    assert trip["date"] == expected
+
+
 def test_optional_columns_may_be_missing():
     data = xlsx([["北辰電腦", date(2026, 12, 10), "台北", 4]])
     cols = {"customer": "經銷商", "date": "", "place": "", "volume": ""}  # 只填客戶欄

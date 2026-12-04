@@ -18,7 +18,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from . import bot_apply, clock, db, dispatch, service, settings
+from . import bot_apply, clock, db, dispatch, service, settings, unassigned
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +90,12 @@ def _to_date(value: Any, today: date) -> str:
     match = _DATE_RE.search(value) if isinstance(value, str) else None
     if not match:
         return ""
-    year, month, day = int(match.group(1) or today.year), int(match.group(2)), int(match.group(3))
+    month, day = int(match.group(2)), int(match.group(3))
+    if not match.group(1):  # 沒寫年份：跟其他地方同一套規則（12 月底看到 1/2 是明年）
+        resolved = unassigned.resolve_month_day(month, day, today)
+        return resolved.isoformat() if resolved else ""
     try:
-        return date(year, month, day).isoformat()
+        return date(int(match.group(1)), month, day).isoformat()
     except ValueError:
         return ""
 

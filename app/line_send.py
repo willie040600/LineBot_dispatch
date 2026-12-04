@@ -161,7 +161,7 @@ def _expand(msgs: list[Outgoing], recipients: list[str]) -> list[Outgoing]:
 
     for msg in msgs:
         if msg.kind == "notify":
-            for to in recipients:
+            for to in dict.fromkeys(recipients):  # 設定裡重複填的 ID 只算一位，不然同一段文字會併兩次
                 add("push", to, msg.text)
             if not recipients:
                 add("notify", "", msg.text)  # 沒設定提醒對象：留一列紀錄，不要悄悄丟掉

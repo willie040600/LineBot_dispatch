@@ -31,7 +31,7 @@ _MISSING_LABEL = "缺資料"
 _QUANTITY_NUMBERS = ("stated_pieces", "stated_weight")
 
 _PIECES_RE = re.compile(r"(\d[\d,]*)\s*(件|板|箱)")
-_WEIGHT_RE = re.compile(r"(\d[\d,.]*)\s*(kg|KG|公斤)")
+_WEIGHT_RE = re.compile(r"(\d[\d,.]*)\s*(kg|公斤)", re.I)  # Kg、kgs 也算
 _AI_DATE_RE = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")
 
 

@@ -70,6 +70,16 @@ def test_notify_expands_and_merges(isolated_db, monkeypatch):
     assert [(r["kind"], r["target"], r["status"]) for r in rows] == [("push", "U1", "sent"), ("push", "U2", "sent")]
 
 
+def test_duplicate_reminder_ids_get_one_push_each(isolated_db, monkeypatch):
+    """「提醒對象ID」填了重複的 ID：每人只收一則，內容也不重複（final review Minor 7）。"""
+    _enable(monkeypatch, recipients="U1, U2，U1 U1")
+    requests = sent(monkeypatch)
+
+    line_send.deliver([Outgoing("notify", "提醒")])
+
+    assert [(r["payload"]["to"], r["payload"]["messages"][0]["text"]) for r in requests] == [("U1", "提醒"), ("U2", "提醒")]
+
+
 def test_push_to_same_target_merged_others_kept_apart(isolated_db, monkeypatch):
     _enable(monkeypatch, recipients="U1")
     requests = sent(monkeypatch)

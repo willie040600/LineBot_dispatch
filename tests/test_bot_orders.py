@@ -96,6 +96,15 @@ def test_order_text_in_special_group_creates_pending_verify_order(bot_db, monkey
     assert outbox() == []  # 專車群不回覆，沒有缺資料也不私訊
 
 
+@pytest.mark.parametrize("quantity, weight", [
+    ("4 件／120 Kg", 120), ("300kgs", 300), ("2 板 1,500 KG", 1500), ("80 公斤", 80), ("4 件", None),
+])
+def test_weight_unit_is_case_insensitive(quantity, weight):
+    """final review Minor 8：「Kg」「kgs」也要讀得到重量，不然會亮缺重量紅燈、自動放行也不放行。"""
+    job = {"group_role": "專車", "text": "", "message_id": "", "user_id": ""}
+    assert bot_apply.order_fields({"quantity": quantity}, job)["stated_weight"] == weight
+
+
 def test_auto_release_mode_skips_verify_when_clean(bot_db, monkeypatch):
     set_setting("核對模式", "自動放行")
     fake_ai(monkeypatch, [

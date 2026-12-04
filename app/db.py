@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS orders (
     created_by      TEXT NOT NULL DEFAULT 'manual',
     -- AI 第一次讀出來的內容；內勤改過之後拿來算 AI 讀單正確率。
     ai_original_json    TEXT NOT NULL DEFAULT '',
+    -- 【異動】的比較基準 ai_last_read_json：AI 讀「原訊息」建單時的結果（跟 ai_original_json 一開始一樣），
+    -- 之後的【異動】不更新它（ai_original_json 會跟著異動改，給正確率用，不能當基準）。空白代表沒有基準。
+    ai_last_read_json   TEXT NOT NULL DEFAULT '',
     -- dispatched_unverified：派車時這張單還沒核對（黃燈警示）；red_dispatch_notified：紅燈單被派車的提醒已推播過一次。
     dispatched_unverified   INTEGER NOT NULL DEFAULT 0,
     red_dispatch_notified   INTEGER NOT NULL DEFAULT 0,
@@ -380,6 +383,9 @@ def _migrate() -> None:
             conn.execute("ALTER TABLE orders ADD COLUMN line_reply_unread INTEGER NOT NULL DEFAULT 0")
         if "last_line_reply_at" not in columns:
             conn.execute("ALTER TABLE orders ADD COLUMN last_line_reply_at TEXT")
+        if "ai_last_read_json" not in columns:  # 舊的單沒有更早的讀取結果，拿 AI 原值當基準（最接近的）
+            conn.execute("ALTER TABLE orders ADD COLUMN ai_last_read_json TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE orders SET ai_last_read_json = ai_original_json WHERE created_by = 'ai'")
         trip_columns = {row["name"] for row in conn.execute("PRAGMA table_info(trips)")}
         if "executing_fleet" not in trip_columns:
             conn.execute("ALTER TABLE trips ADD COLUMN executing_fleet TEXT NOT NULL DEFAULT ''")

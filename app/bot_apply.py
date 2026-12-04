@@ -226,7 +226,7 @@ def _job_order_ids(job: dict[str, Any]) -> list[int]:
 
 
 def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
-    """【異動】：AI 讀「原文＋異動內容」，把結果套到原單，只覆蓋有值的欄位，版本號 +1。
+    """【異動】：AI 讀「原文＋異動內容」，把結果套到原單，只覆蓋有值、而且是這次異動改的欄位（`_changed_by_this_change`），版本號 +1。
 
     原單只有一張：第一筆結果就是它（多的忽略）。原單有好幾張：每筆結果依客戶對到原單（`match_results`），
     只套用對得到、而且只對到一張的；對不到或分不出來的那幾筆不套用，事件放進收件匣並通知提醒對象（`_park_unmatched`）。
@@ -246,6 +246,9 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
     results = bot_ai.read_orders(text, job["group_role"], clock.today()).get("orders") or []
     shifts = bot_ai.relative_date_shift(text, clock.today())  # 「提貨延後一天」：AI 不會算日期，用規則算
     shift_words = bot_ai.has_shift_verb(text)
+    change = bot_ai.split_change(text)[1] or ""
+    written_dates, _ = bot_ai.change_explicit_dates(change, clock.today())
+    stated = {_DATE_FIELD_OF[f] for f in written_dates}  # 異動內容寫明的日期（Minor 12）：一定算這次改的
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
         # 日期位移是規則，不靠 AI 讀到什麼：只有一張原單時，AI 沒讀出內容位移照樣套；
@@ -286,6 +289,7 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
                 fields = order_fields(x, job)
                 data = {k: fields[k] for k in _CHANGE_FIELDS
                         if k not in _QUANTITY_NUMBERS and fields[k] not in ("", None)}
+                data = _changed_by_this_change(order, data, change, stated)
                 if "quantity_text" in data:  # 貨量原文換了，件數／重量跟著重算（讀不出來就清空），護欄才不會拿舊數字比
                     data.update({k: fields[k] for k in _QUANTITY_NUMBERS})
                 data["missing_fields"] = fields["missing_fields"]
@@ -335,6 +339,44 @@ def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bo
         if unmatched:  # 放在 _set_waiting_result 後面：它會把 pending 的事件改回 auto
             outgoing += _park_unmatched(conn, job, unmatched, note)
     return outgoing
+
+
+_DATE_FIELD_OF = {"pickup": "ship_date", "delivery": "delivery_date"}
+
+
+def _change_baseline(order: dict[str, Any]) -> dict[str, Any] | None:
+    """這張單的【異動】比較基準（`ai_last_read_json`，AI 讀原訊息建單時的結果）；沒有、壞掉回 None。"""
+    try:
+        base = json.loads(order.get("ai_last_read_json") or "")
+    except (TypeError, ValueError):
+        return None
+    return base if isinstance(base, dict) else None
+
+
+def _changed_by_this_change(
+    order: dict[str, Any], data: dict[str, Any], change: str, stated: set[str]
+) -> dict[str, Any]:
+    """AI 重讀「原訊息＋這次異動」讀到的欄位裡，留下這次異動真正改的（final review Important 2）。
+
+    原訊息裡沒被這次異動提到的欄位，AI 讀到的仍是原訊息的舊值；全部寫回會吃掉前一次異動和看板上的人工更正。
+    以建單時的讀取結果（`_change_baseline`）為準：
+    * 跟基準不一樣 → 這次改的，寫。
+    * 跟基準一樣、但跟單上現在的值不一樣：值寫在異動內容裡（去掉空白比，例如「交貨改回 測試甲倉」）才寫，
+      否則是重讀原訊息的舊值，不寫。異動內容寫明的日期（`stated`，Minor 12）一律寫。
+    * 沒有基準（看板手建、收件匣轉單、華碩 Excel，或這個欄位基準裡沒有）→ 照舊，AI 讀到的都寫。
+    日期位移在呼叫端另外套，不經過這裡。
+    """
+    base = _change_baseline(order)
+    if base is None:
+        return data
+    flat_change = _norm_customer(change)
+    kept = {}
+    for key, value in data.items():
+        if key not in base or key in stated or _norm_customer(value) != _norm_customer(base[key]):
+            kept[key] = value
+        elif _norm_customer(value) != _norm_customer(order.get(key)) and _norm_customer(value) in flat_change:
+            kept[key] = value
+    return kept
 
 
 def _shift_unapplied_notice(order_nos: list[str], text: str) -> Outgoing:

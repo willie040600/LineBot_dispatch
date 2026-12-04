@@ -27,7 +27,7 @@ NEW_TABLE_COLUMNS = {
 
 NEW_ORDER_COLUMNS = {
     "pickup_time", "delivery_date", "delivery_time", "quantity_text", "urgent", "missing_fields",
-    "source_group_role", "source_message_id", "source_user_id", "created_by", "ai_original_json",
+    "source_group_role", "source_message_id", "source_user_id", "created_by", "ai_original_json", "ai_last_read_json",
     "dispatched_unverified", "red_dispatch_notified",
 }
 
@@ -76,6 +76,23 @@ def test_new_tables_and_columns_exist(isolated_db):
     assert order["created_by"] == "manual"
     assert order["ai_original_json"] == ""
     assert order["dispatched_unverified"] == 0
+
+
+def test_existing_database_gets_the_change_baseline_from_the_ai_original(isolated_db):
+    """final review Important 2：舊資料庫補 `ai_last_read_json`，AI 建的單從 `ai_original_json` 帶過來，其他單留空。"""
+    path = db.db_path()
+    path.unlink()
+    with sqlite3.connect(path) as conn:
+        conn.executescript("\n".join(line for line in db.SCHEMA.splitlines() if "ai_last_read_json" not in line))
+        conn.execute("INSERT INTO orders (order_no, business_date, seq, created_at, updated_at, created_by, ai_original_json) "
+                     "VALUES ('#1203-001', '2026-12-03', 1, '', '', 'ai', '{\"destination\": \"測試乙倉\"}')")
+        conn.execute("INSERT INTO orders (order_no, business_date, seq, created_at, updated_at) "
+                     "VALUES ('#1203-002', '2026-12-03', 2, '', '')")
+    db.init_db()
+    db.init_db()  # 重跑不會出錯
+    with db.reading() as conn:
+        rows = [r["ai_last_read_json"] for r in conn.execute("SELECT ai_last_read_json FROM orders ORDER BY seq")]
+    assert rows == ['{"destination": "測試乙倉"}', ""]
 
 
 def test_trip_defaults_for_line_dispatch(isolated_db):

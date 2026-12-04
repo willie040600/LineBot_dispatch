@@ -430,8 +430,11 @@ def clean_orders(result, text, role, today=None):
     # 小模型就算提示詞寫了還是會犯的錯，在這裡用固定規則修掉
     # today 只有華碩標題日期用得到；沒傳（None）就跳過那一條。這裡改的是 AI 讀出的日期，
     # 之後 bot_apply.fix_asus_date 才會依「華碩日期順延」設定往後挪，順序不能反
-    # 【異動】工作（文字帶 CHANGE_HEADER）不套標題規則：第一行仍是原單的標題，異動若改了日期不能被改回去
-    heading_date = asus_heading_date(text, today) if role == "華碩" and today and split_change(text)[1] is None else ""
+    # 【異動】工作（文字帶 CHANGE_HEADER）只在異動內容沒寫任何月/日時才套標題規則：異動改了日期不能被改回去；
+    # 沒提到日期的異動照樣套，AI 填的今天才不會被當成「這次改的」寫回單上（bot_apply 以建單時的讀取結果為基準）
+    change = split_change(text)[1]
+    use_heading = bool(today) and (change is None or not explicit_dates(change, today, skip_slash_quantity=True))
+    heading_date = asus_heading_date(text, today) if role == "華碩" and use_heading else ""
     for o in result.get("orders", []):
         if role == "華碩" and not o["delivery_place"]:  # 華碩材積彙總只有出車日，沒有交貨日
             o["delivery_date"] = o["delivery_time"] = ""

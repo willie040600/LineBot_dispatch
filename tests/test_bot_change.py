@@ -503,6 +503,137 @@ def test_change_reply_to_inbox_image_enqueues_job_for_converted_order(bot_db, mo
     assert get_order(order["id"])["delivery_time"] == "15:00前"
 
 
+# ---------------------------------------------------------------- 【異動】只寫這次真正改的欄位（final review Important 2）
+# 【異動】讓 AI 重讀「原文＋這次的異動」，原文裡沒被這次異動提到的欄位仍是舊值。以 AI 讀原文建單時的結果
+# （`ai_last_read_json`）為基準：這次讀到的跟基準不同才寫；跟基準一樣、但跟單上不同，只有值寫在異動內容裡才寫（改回原值）
+def bot_order(monkeypatch, *later: dict, text: str = ORIGINAL_MSG, read: dict | None = None) -> dict:
+    """機器人讀原訊息建一張單（AI 讀到 `read`），之後的 AI 回應依序是 `later`。"""
+    fake_ai(monkeypatch, [ai_result(ai_order(**(read or ORIGINAL_READ))), *later])
+    ingest(text_event("e-orig", text, msg_id="m-orig"))
+    run_jobs()
+    [order] = all_orders()
+    return order
+
+
+def test_second_change_keeps_what_the_first_change_set(bot_db, monkeypatch):
+    order = bot_order(monkeypatch,
+                      ai_result(ai_order(**{**ORIGINAL_READ, "delivery_place": "測試丁倉"})),
+                      ai_result(ai_order(**{**ORIGINAL_READ, "pickup_time": "10:00"})))  # 重讀原文：交貨又是乙倉
+    reply("e-change-1", "【異動】交貨改測試丁倉")
+    run_jobs()
+    assert get_order(order["id"])["destination"] == "測試丁倉"
+
+    reply("e-change-2", "【異動】取貨時間改 10:00")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["pickup_time"] == "10:00" and after["destination"] == "測試丁倉"
+
+
+def test_board_correction_survives_an_unrelated_change(bot_db, monkeypatch):
+    order = bot_order(monkeypatch, ai_result(ai_order(**ORIGINAL_READ, delivery_time="15:00前")))
+    corrected = service.update_order(order["id"], {"version": order["version"], "destination": "測試丙倉"})
+
+    reply("e-change", CHANGE_TEXT)
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["delivery_time"] == "15:00前" and after["destination"] == "測試丙倉"
+    assert after["version"] == corrected["version"] + 1
+
+
+def test_change_back_to_the_original_value_is_applied(bot_db, monkeypatch):
+    order = bot_order(monkeypatch,
+                      ai_result(ai_order(**{**ORIGINAL_READ, "delivery_place": "測試丁倉"})),
+                      ai_result(ai_order(**ORIGINAL_READ)))  # 改回原文的值：跟基準一樣
+    reply("e-change-1", "【異動】交貨改測試丁倉")
+    run_jobs()
+
+    reply("e-change-2", "【異動】交貨改回 測試 乙倉")  # 空白不影響比對
+    run_jobs()
+
+    assert get_order(order["id"])["destination"] == "測試乙倉"
+
+
+def test_value_equal_to_the_original_read_but_not_in_the_change_text_is_not_written(bot_db, monkeypatch):
+    order = bot_order(monkeypatch,
+                      ai_result(ai_order(**{**ORIGINAL_READ, "delivery_place": "測試丁倉"})),
+                      ai_result(ai_order(**ORIGINAL_READ, notes="需磅空車重")))
+    reply("e-change-1", "【異動】交貨改測試丁倉")
+    run_jobs()
+    reply("e-change-2", "【異動】注意事項：需磅空車重")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["destination"] == "測試丁倉" and after["note"] == "需磅空車重"
+
+
+def test_explicit_change_date_back_to_the_original_is_applied(bot_db, monkeypatch):
+    # 日期在異動內容裡寫成「12/10」，跟單上的「2026-12-10」字面不同：異動寫明的日期（Minor 12）照樣算這次改的
+    order = bot_order(monkeypatch,
+                      ai_result(ai_order(**{**ORIGINAL_READ, "pickup_date": "2026/12/11"})),
+                      ai_result(ai_order(**ORIGINAL_READ)))
+    with clock.at("2026-12-03T09:00:00"):
+        reply("e-change-1", "【異動】提貨改 12/11")
+        run_jobs()
+        assert get_order(order["id"])["ship_date"] == "2026-12-11"
+        reply("e-change-2", "【異動】提貨改回 12/10")
+        run_jobs()
+    assert get_order(order["id"])["ship_date"] == "2026-12-10"
+
+
+def test_relative_shift_still_applies_on_top_of_the_original_read(bot_db, monkeypatch):
+    order = bot_order(monkeypatch, ai_result(ai_order(**ORIGINAL_READ)))
+    reply("e-change", "【異動】提貨延後一天")
+    run_jobs()
+    assert get_order(order["id"])["ship_date"] == "2026-12-11"
+
+
+@pytest.mark.parametrize("postpone", ["否", "是"])
+def test_unrelated_change_on_an_asus_summary_keeps_the_heading_date(isolated_db, monkeypatch, postpone):
+    """華碩材積彙總：建單時取貨日用標題的 12/4（AI 填今天）；之後無關日期的【異動】AI 又填今天，不能把標題日期改掉。"""
+    set_role(GROUP, "華碩")
+    set_setting("華碩日期順延", postpone)
+    set_setting("華碩建單來源", "文字")  # 華碩群的彙總文字直接讀單
+    read = {"customer": "測試經銷甲", "pickup_date": "2026/12/03", "quantity": "12才 3張"}
+    with clock.at("2026-12-03T09:00:00"):
+        order = bot_order(monkeypatch, ai_result(ai_order(**{**read, "quantity": "12才 4張"})),
+                          text="12/4 材積\n測試經銷甲 12才 3張", read=read)
+        heading = "2026-12-07" if postpone == "是" else "2026-12-04"  # 12/4 是週五，順延到下個工作日
+        assert order["ship_date"] == heading
+        reply("e-change", "【異動】測試經銷甲 改 12才 4張")
+        run_jobs()
+    after = get_order(order["id"])
+    assert after["quantity_text"] == "12才 4張" and after["ship_date"] == heading
+
+
+def test_change_on_a_manual_order_without_source_text_still_applies_what_the_ai_read(bot_db, monkeypatch):
+    """不是 AI 建的單（看板手建、收件匣轉單，原文空白）沒有基準：照舊寫 AI 讀到的欄位，【異動】才不會失效。"""
+    image = text_event("e-img", "", msg_id="m-img")
+    image["message"] = {"id": "m-img", "type": "image", "contentProvider": {"type": "line"}}
+    ingest(image)
+    order = service.create_order({"customer": "測試光電", "origin": "測試甲倉", "destination": "測試乙倉",
+                                  "ship_date": "2026-12-10"})
+    line_ingest.mark_event_converted("e-img", order["id"])
+    assert order["source_text"] == "" and order["created_by"] == "manual"
+    fake_ai(monkeypatch, [ai_result(ai_order(customer="測試光電", delivery_place="測試丁倉", delivery_time="15:00前"))])
+
+    reply("e-change", "【異動】交貨改測試丁倉 15:00前", quoted="m-img")
+    run_jobs()
+
+    after = get_order(order["id"])
+    assert after["destination"] == "測試丁倉" and after["delivery_time"] == "15:00前"
+
+
+def test_bot_order_keeps_the_original_read_as_the_change_baseline(bot_db, monkeypatch):
+    order = bot_order(monkeypatch, ai_result(ai_order(**{**ORIGINAL_READ, "delivery_place": "測試丁倉"})))
+    base = json.loads(order["ai_last_read_json"])
+    assert base == json.loads(order["ai_original_json"]) and base["destination"] == "測試乙倉"
+    reply("e-change", "【異動】交貨改測試丁倉")
+    run_jobs()
+    assert json.loads(get_order(order["id"])["ai_last_read_json"]) == base  # 異動不更新基準
+
+
 # ---------------------------------------------------------------- 【異動】
 def test_change_enqueues_job_and_replies(bot_db, monkeypatch):
     calls = fake_ai(monkeypatch, [ai_result(ai_order(delivery_time="15:00前"), ai_order())])

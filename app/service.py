@@ -627,6 +627,7 @@ def create_order_in(conn: sqlite3.Connection, data: dict[str, Any], actor: str) 
         "source_user_id": str(data.get("source_user_id") or "").strip(),
         "created_by": str(data.get("created_by") or "manual").strip() or "manual",
         "ai_original_json": str(data.get("ai_original_json") or ""),
+        "ai_last_read_json": str(data.get("ai_original_json") or ""),  # 【異動】的比較基準，異動不更新
         "guardrails_json": "[]",
         "verified": 0,
         "verified_by": "",

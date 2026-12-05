@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import io
 import json
+from datetime import datetime
 
 import pytest
 
-from app import ai_draft, ai_jobs, ai_stats, bot_apply, clock, db, dispatch, line_ingest, service
+from app import ai_draft, ai_jobs, ai_stats, bot_apply, bot_router, clock, db, dispatch, line_ingest, service
 from conftest import GROUP, USER, fake_ai, set_role, set_setting, text_event
 
 ORIGINAL_MSG = "客戶：測試光電\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n貨量：4 件／9,495 KG"
@@ -91,6 +92,11 @@ def outbox() -> list[dict]:
         return db.rows(conn, "SELECT * FROM line_outbox ORDER BY id")
 
 
+def line_ms(taipei: str) -> int:
+    """台北時間 → LINE 事件的 timestamp（epoch 毫秒）：訊息日（相對日期、寫「12/11」的年份）以它為準。"""
+    return int(datetime.fromisoformat(taipei).replace(tzinfo=clock.TAIPEI).timestamp() * 1000)
+
+
 def dispatch_to(order_id: int, driver: str, message_id: str = "m-d") -> None:
     with db.transaction() as conn:
         dispatch.record_dispatch(conn, order_id, driver, "大車", message_id)
@@ -104,8 +110,8 @@ def bot_db(isolated_db):
 
 
 # ---------------------------------------------------------------- 【取消】
-def test_cancel_reply_cancels_all_orders_from_message(bot_db, monkeypatch):
-    # 完整走一遍：原訊息 → AI 建兩張單 → 回覆原訊息寫【取消】
+def test_cancel_reply_saying_all_cancels_every_order_from_message(bot_db, monkeypatch):
+    # 完整走一遍：原訊息 → AI 建兩張單 → 回覆原訊息寫【取消】「全部」
     fake_ai(monkeypatch, [ai_result(
         ai_order(customer="測試光電 A", pickup_date="2026/12/10", pickup_place="測試甲倉", delivery_place="測試乙倉"),
         ai_order(customer="測試光電 B", pickup_date="2026/12/10", pickup_place="測試甲倉", delivery_place="測試丙倉"),
@@ -115,7 +121,7 @@ def test_cancel_reply_cancels_all_orders_from_message(bot_db, monkeypatch):
     with db.reading() as conn:
         first, second = db.rows(conn, "SELECT * FROM orders ORDER BY id")
 
-    result = reply("e-cancel", "【取消】客戶不要了")
+    result = reply("e-cancel", "【取消】客戶不要了，全部取消")
     assert result["auto"] == 1 and result["reply_noted"] == 0
     after = [get_order(first["id"]), get_order(second["id"])]
     assert [o["status"] for o in after] == ["cancelled", "cancelled"]
@@ -159,11 +165,67 @@ def test_cancel_notify_lists_only_open_trip_drivers(bot_db):
     assert push["text"] == f"{order['order_no']} 已取消，原本派給 測試乙司機、測試丙司機，記得通知司機"
 
 
-def test_cancel_without_driver_does_not_notify(bot_db):
-    [order] = make_orders(1)
-    reply("e-cancel", "【取消】")
-    assert get_order(order["id"])["status"] == "cancelled"
-    assert [m["kind"] for m in outbox()] == ["reply"]
+def test_cancel_without_driver_still_tells_the_reminder_target_in_one_message(bot_db):
+    first, second = make_orders(2)
+    reply("e-cancel", "【取消】全部")
+    assert [get_order(o["id"])["status"] for o in (first, second)] == ["cancelled", "cancelled"]
+    assert sorted(m["kind"] for m in outbox()) == ["push", "reply"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert push["target"] == BOSS
+    assert push["text"] == (f"LINE【取消】已取消 {first['order_no']} 測試光電 A、{second['order_no']} 測試光電 B"
+                            "（還沒派司機）")
+
+
+# P0-1：原訊息建了好幾張單，【取消】只取消有點名的；沒點名就一張都不動，進收件匣
+def test_cancel_names_one_customer_and_only_that_order_is_cancelled(bot_db):
+    first, second, third = make_orders(3)
+
+    reply("e-cancel", "【取消】測試光電 B 不用來了")
+
+    assert [get_order(o["id"])["status"] == "cancelled" for o in (first, second, third)] == [False, True, False]
+    row = event_row("e-cancel")
+    assert row["status"] == "auto"
+    assert row["note"] == f"取消 {second['order_no']}；沒點名、沒動：{first['order_no']}、{third['order_no']}"
+    [msg] = [m for m in outbox() if m["kind"] == "reply"]
+    assert msg["text"] == f"已取消 {second['order_no']}"
+
+
+def test_cancel_by_a_unique_name_fragment(bot_db):
+    first = make_orders(1, customer="晨光鏡業股份有限公司")[0]
+    second = make_orders(1, customer="測試精密")[0]
+
+    reply("e-cancel", "【取消】晨光那趟取消")
+
+    assert get_order(first["id"])["status"] == "cancelled"
+    assert get_order(second["id"])["status"] != "cancelled"
+
+
+def test_cancel_filtered_by_the_written_date(bot_db):
+    first, second = make_orders(2)
+    with db.transaction() as conn:
+        conn.execute("UPDATE orders SET ship_date = '2026-12-11' WHERE id = ?", (second["id"],))
+
+    reply("e-cancel", "【取消】12/11 那趟不用了", ts_ms=line_ms("2026-12-04T09:00:00"))
+
+    assert get_order(first["id"])["status"] != "cancelled"
+    assert get_order(second["id"])["status"] == "cancelled"
+
+
+def test_cancel_that_names_nothing_cancels_nothing_and_goes_to_the_inbox(bot_db):
+    first, second = make_orders(2)
+
+    result = reply("e-cancel", "【取消】客戶不要了")
+
+    assert result["pending"] == 1
+    assert [get_order(o["id"])["status"] == "cancelled" for o in (first, second)] == [False, False]
+    row = event_row("e-cancel")
+    assert row["status"] == "pending" and "沒寫是哪一張，一張都沒取消" in row["note"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert push["target"] == BOSS
+    assert first["order_no"] in push["text"] and second["order_no"] in push["text"]
+    assert "「【取消】客戶不要了」" in push["text"]
+    [msg] = [m for m in outbox() if m["kind"] == "reply"]
+    assert msg["text"] == bot_apply.CANCEL_WHICH_HINT
 
 
 def test_cancel_skips_completed_and_already_cancelled(bot_db):
@@ -221,7 +283,7 @@ def test_asus_group_change_no_reply(isolated_db, monkeypatch):
     run_jobs()
     assert get_order(first["id"])["destination"] == "測試丁倉"
 
-    reply("e-cancel", "【取消】")
+    reply("e-cancel", "【取消】全部")
     assert [get_order(o["id"])["status"] for o in (first, second)] == ["cancelled", "cancelled"]
     assert [m for m in outbox() if m["kind"] == "reply"] == []
 
@@ -328,8 +390,12 @@ def test_waiting_change_goes_to_inbox_when_order_job_fails(bot_db, monkeypatch, 
     assert f"{label}：原訊息的 AI 讀單失敗" in row["note"] and "壞輸出" in row["note"] and "收件匣" in row["note"]
     assert "e-wait" in [e["event_id"] for e in line_ingest.list_inbox()["events"]]
     assert jobs()[1]["result_note"] == row["note"]
-    [push] = [m for m in outbox() if m["kind"] == "push"]  # 另外通知提醒對象，免得沒人看收件匣
-    assert label in push["text"] and "原訊息的 AI 讀單失敗" in push["text"]
+    # 另外通知提醒對象，免得沒人看收件匣：原訊息讀單失敗（P0-4）一則、這則【取消】【異動】一則
+    order_push, change_push = [m for m in outbox() if m["kind"] == "push"]
+    assert order_push["text"].startswith("AI 讀單失敗（") and "壞輸出" in order_push["text"]
+    assert ORIGINAL_MSG.split("\n")[0] in order_push["text"]  # 附原文，提醒對象不用開看板就知道是哪則
+    assert label in change_push["text"] and "原訊息的 AI 讀單失敗" in change_push["text"]
+    assert event_row("e-orig")["status"] == "pending"  # 原訊息本身也進收件匣，可以人工轉單
 
 
 def test_waiting_change_whose_own_read_fails_goes_to_inbox(bot_db, monkeypatch):
@@ -1609,3 +1675,45 @@ def test_cancelled_order_absent_from_health_and_exports(isolated_db):
     assert kept["order_no"] in csv_text and dropped["order_no"] not in csv_text
     summary_nos = [row[0].value for row in workbook["當日派車總表"].iter_rows(min_row=2)]
     assert summary_nos == [kept["order_no"]]
+
+
+# ---------------------------------------------------------------- P0-2：沒按「回覆」直接寫【取消】【異動】
+@pytest.mark.parametrize("text", ["【取消】測試光電 不用來了", "【異動】測試光電 交貨改 16:00"])
+def test_unquoted_change_goes_to_the_inbox_without_ai(bot_db, text):
+    [order] = make_orders(1)
+
+    result = ingest(text_event("e-loose", text))
+
+    assert result["pending"] == 1
+    assert get_order(order["id"])["status"] != "cancelled"
+    assert jobs() == []  # 不排 AI、不猜是哪一張
+    row = event_row("e-loose")
+    assert row["status"] == "pending" and "沒有回覆原訊息" in row["note"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert push["target"] == BOSS and f"「{text}」" in push["text"]
+    assert [m for m in outbox() if m["kind"] == "reply"] == []  # 專車群不回話
+
+
+@pytest.mark.parametrize(("role", "hint"), [("大車", True), ("小車", True), ("華碩", False)])
+def test_unquoted_change_teaches_how_to_reply_only_in_the_fleet_groups(isolated_db, role, hint):
+    set_role(GROUP, role)
+    set_setting("提醒對象ID", BOSS)
+
+    ingest(text_event("e-loose", "【取消】明天那趟不用了"))
+
+    replies = [m["text"] for m in outbox() if m["kind"] == "reply"]
+    assert replies == ([bot_router.QUOTE_HINT] if hint else [])
+    assert event_row("e-loose")["status"] == "pending"
+
+
+def test_unquoted_change_in_an_ignored_group_is_only_logged(isolated_db):
+    ingest(text_event("e-loose", "【取消】明天那趟不用了", group="Cgroup-unset"))
+    assert event_row("e-loose")["status"] == "ignored"
+    assert outbox() == []
+
+
+def test_unquoted_change_message_is_truncated_to_60_chars_in_the_notice(bot_db):
+    text = "【異動】" + "測" * 100
+    ingest(text_event("e-loose", text))
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert f"「{text[:60]}」" in push["text"]

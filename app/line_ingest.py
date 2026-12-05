@@ -86,6 +86,22 @@ def _iso_from_relay(value: Any) -> str | None:
     return parsed.astimezone(clock.TAIPEI).isoformat(timespec="seconds")
 
 
+def _mentionees(message: dict[str, Any], text: str) -> list[dict[str, str]]:
+    """文字訊息裡 @ 到、LINE 有給 userId 的人：[{"user_id", "text"}]，text 是訊息裡那一段「@暱稱」。
+    派車配對用 userId 對司機名單（`dispatch._mention_names`），比對暱稱準。"""
+    mention = message.get("mention") if isinstance(message.get("mention"), dict) else {}
+    found: list[dict[str, str]] = []
+    for item in mention.get("mentionees") or []:
+        if not isinstance(item, dict) or not item.get("userId"):
+            continue
+        try:
+            start, length = int(item.get("index")), int(item.get("length"))
+        except (TypeError, ValueError):
+            continue
+        found.append({"user_id": str(item["userId"]), "text": text[start:start + length]})
+    return found
+
+
 def _normalize(item: Any) -> dict[str, Any] | None:
     """接受中繼站格式 {event_id, received_at, event} 或 LINE 原始事件；無法辨識時回傳 None。"""
     if not isinstance(item, dict):
@@ -133,6 +149,7 @@ def _normalize(item: Any) -> dict[str, Any] | None:
         "msg_type": msg_type,
         "raw_text": raw_text,
         "file_name": str(message.get("fileName") or ""),
+        "mentions": _mentionees(message, raw_text) if msg_type == "text" else [],
         "timestamp": timestamp if isinstance(timestamp, (int, float)) else None,
         "received_at": _iso_from_ms(timestamp) or _iso_from_relay(relay_received) or clock.now_iso(),
     }
@@ -286,6 +303,8 @@ def _store_event(n: dict[str, Any], media: dict[str, Any] | None, *,
             outgoing = direct or []  # 重複的事件在上面就回去了，所以同一則私訊只會回覆一次
         elif status == "auto":
             note, outgoing = bot_router.execute(conn, n, decision["decision"], media, member_name)
+            if decision["decision"].inbox:  # 機器人處理完仍要人看：進收件匣（有附件的連原檔一起存）
+                status = "pending"
 
         attachment_id = None
         if status == "pending" and n["msg_type"] in ("image", "file"):
@@ -313,6 +332,7 @@ def _store_event(n: dict[str, Any], media: dict[str, Any] | None, *,
             "note": note,
             "received_at": n["received_at"],
             "created_at": now_str,
+            "mentions_json": json.dumps(n["mentions"], ensure_ascii=False) if n.get("mentions") else "",
         })
 
         if order and decision["bind"]:

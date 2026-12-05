@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Callable
 
 from . import ai_draft, clock, db, line_send
@@ -81,6 +81,18 @@ def enqueue(
         (event_id, type, group_role, message_id, user_id, text, order_ids, clock.now_iso()),
     )
     return int(cursor.lastrowid) if cursor.rowcount == 1 else None
+
+
+def message_day(conn: sqlite3.Connection, event_id: str) -> date:
+    """這筆工作的 LINE 訊息是哪一天送出的（`line_events.received_at`，台北時間）；找不到事件就用今天（`clock.day_of`）。"""
+    row = db.one(conn, "SELECT received_at FROM line_events WHERE event_id = ?", (event_id,))
+    return clock.day_of(row["received_at"] if row else None)
+
+
+def job_day(job: dict) -> date:
+    """處理程式用：工作的訊息日（相對日期「明天」以這天為準，不是 AI 真正讀到的那天）。"""
+    with db.reading() as conn:
+        return message_day(conn, job["event_id"])
 
 
 def claim_next() -> dict | None:

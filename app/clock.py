@@ -25,6 +25,17 @@ def today() -> date:
     return now().date()
 
 
+def day_of(iso: str | None) -> date:
+    """ISO 時間字串是台北的哪一天（LINE 訊息送出那天）；沒有時區的當作台北時間；空的或認不得就用今天。
+
+    「明天」「下週一」這類相對日期要以訊息送出那天為準：本機 AI 晚上沒開、隔天早上才讀，不能變成後天。"""
+    try:
+        moment = datetime.fromisoformat(str(iso or "").replace("Z", "+00:00"))
+    except ValueError:
+        return today()
+    return (moment if moment.tzinfo else moment.replace(tzinfo=TAIPEI)).astimezone(TAIPEI).date()
+
+
 def next_workday(day: date) -> date:
     """下一個工作日：至少往後一天，再跳過週六日（不含國定假日；同舊機器人 nextWorkday_）。"""
     day += timedelta(days=1)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -146,7 +147,7 @@ def test_auto_close_catches_up_after_the_computer_was_asleep_at_0300(isolated_db
     order = make_order(ship_date=iso(WED))
     dispatch_to(order["id"])
 
-    assert scheduler.tick(at(THU, 9, 0)) == ["auto_close"]
+    assert scheduler.tick(at(THU, 9, 0)) == ["auto_close", "backup"]
 
     assert get_order(order["id"])["status"] == "completed"
     assert runs()["auto_close"] == iso(THU)
@@ -155,8 +156,9 @@ def test_auto_close_catches_up_after_the_computer_was_asleep_at_0300(isolated_db
 
 def test_cleanup_catches_up_later_on_sunday(isolated_db, catch_up):
     add_old_outbox_row()
-    with db.transaction() as conn:  # 自動結案今天已經跑過，只看清理
-        conn.execute("INSERT INTO scheduler_runs (name, last_run_date) VALUES ('auto_close', ?)", (iso(SUN),))
+    with db.transaction() as conn:  # 自動結案、備份今天已經跑過，只看清理
+        conn.executemany("INSERT INTO scheduler_runs (name, last_run_date) VALUES (?, ?)",
+                         [("auto_close", iso(SUN)), ("backup", iso(SUN))])
 
     assert scheduler.tick(at(SUN, 14, 0)) == ["cleanup"]  # 週日 03:10 電腦沒開，下午開機才補跑
 
@@ -168,7 +170,7 @@ def test_catch_up_never_applies_to_reminders(isolated_db, catch_up):
     make_order(ship_date=iso(WED))  # 有沒派的單：提醒要是跑了就會發出去
     ran = scheduler.tick(at(THU, 23, 0))  # 一整天都沒開機，晚上 11 點才開
 
-    assert set(ran) == {"auto_close"}  # 只有自動結案補跑；清理週四不跑
+    assert set(ran) == {"auto_close", "backup"}  # 只有自動結案、備份補跑；清理週四不跑
     assert outbox() == []
     assert {"remind_today", "snapshot", "check_asus", "remind_upcoming", "daily_summary"} <= set(runs())
 
@@ -211,7 +213,7 @@ def test_parse_hhmm_is_shared_by_the_settings_page_and_the_scheduler(value, expe
 
 def test_each_job_runs_at_its_own_time(isolated_db):
     names = {
-        (3, 2): "auto_close", (7, 31): "remind_today", (16, 31): "snapshot", (16, 46): "check_asus",
+        (3, 2): "auto_close", (3, 21): "backup", (7, 31): "remind_today", (16, 31): "snapshot", (16, 46): "check_asus",
         (17, 31): "remind_upcoming", (22, 1): "daily_summary",
     }
     for (hour, minute), name in names.items():
@@ -349,8 +351,70 @@ def test_delivery_failure_does_not_break_tick(isolated_db, monkeypatch, caplog):
     assert runs()["remind_today"] == iso(THU)
 
 
-def test_only_auto_close_and_cleanup_catch_up():
-    assert CATCH_UP_JOBS == {"auto_close", "cleanup"}  # 提醒類的工作錯過不補發（spec 5.11）
+def test_only_auto_close_cleanup_and_backup_catch_up():
+    assert CATCH_UP_JOBS == {"auto_close", "cleanup", "backup"}  # 提醒類的工作錯過不補發（spec 5.11）
+
+
+def test_daily_backup_runs_at_0320_and_catches_up(isolated_db, catch_up):
+    with db.transaction() as conn:  # 只看備份
+        conn.executemany("INSERT INTO scheduler_runs (name, last_run_date) VALUES (?, ?)",
+                         [("auto_close", iso(THU)), ("cleanup", iso(THU))])
+
+    assert scheduler.tick(at(THU, 3, 19)) == []
+    assert scheduler.tick(at(THU, 9, 0)) == ["backup"]  # 03:20 電腦睡著，開機後補做
+
+    assert (db.backups_dir() / f"daily_{THU:%Y%m%d}.db").exists()
+    assert scheduler.tick(at(THU, 9, 5)) == []
+
+
+def test_daily_backup_is_a_readable_copy_without_a_leftover_partial(isolated_db):
+    make_order()
+
+    target = db.daily_backup(THU)
+
+    assert target.name == f"daily_{THU:%Y%m%d}.db"
+    assert not list(db.backups_dir().glob("*.partial"))
+    copy = sqlite3.connect(target)
+    try:
+        assert copy.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 1
+    finally:
+        copy.close()
+
+
+def test_daily_backup_keeps_only_the_newest_30(isolated_db):
+    folder = db.backups_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in range(1, 32):  # 舊的 31 份：12/01～12/31（上一年）
+        (folder / f"daily_202512{n:02d}.db").write_bytes(b"")
+    keep = folder / "before_reset_20251201_000000_000000.db"
+    keep.write_bytes(b"")
+
+    db.daily_backup(THU)
+
+    names = sorted(p.name for p in folder.glob("daily_*.db"))
+    assert len(names) == db.DAILY_BACKUP_KEEP
+    assert names[-1] == f"daily_{THU:%Y%m%d}.db"
+    assert "daily_20251201.db" not in names and "daily_20251202.db" not in names
+    assert keep.exists()  # 重設前的備份不算在每日備份裡
+
+
+def test_backup_failure_leaves_no_finished_looking_file(isolated_db, monkeypatch):
+    real_connect = db.connect
+
+    class Broken:
+        def backup(self, destination):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(db, "connect", lambda *a, **k: Broken())
+    with pytest.raises(sqlite3.OperationalError):
+        db.daily_backup(THU)
+    monkeypatch.setattr(db, "connect", real_connect)
+
+    assert not (db.backups_dir() / f"daily_{THU:%Y%m%d}.db").exists()
+    assert not list(db.backups_dir().glob("*.partial"))
 
 
 def test_jobs_table_matches_the_spec(isolated_db):
@@ -363,6 +427,7 @@ def test_jobs_table_matches_the_spec(isolated_db):
         "daily_summary": ("時間_每日總表", False),
         "auto_close": ("03:00", False),
         "cleanup": ("03:10", False),
+        "backup": ("03:20", False),
     }
 
 

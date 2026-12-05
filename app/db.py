@@ -6,6 +6,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -201,7 +202,9 @@ CREATE TABLE IF NOT EXISTS line_events (
     linked_order_id     INTEGER REFERENCES orders(id) ON DELETE SET NULL,
     note                TEXT NOT NULL DEFAULT '',
     received_at         TEXT NOT NULL,
-    created_at          TEXT NOT NULL
+    created_at          TEXT NOT NULL,
+    -- 文字訊息裡 @ 到的人（LINE 的 mention）：JSON [{"user_id", "text"}]，沒有就是空字串。派車配對用 userId 對司機名單
+    mentions_json       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_line_events_status ON line_events(status, received_at);
 CREATE INDEX IF NOT EXISTS idx_line_events_order ON line_events(linked_order_id);
@@ -386,6 +389,9 @@ def _migrate() -> None:
         if "ai_last_read_json" not in columns:  # 舊的單沒有更早的讀取結果，拿 AI 原值當基準（最接近的）
             conn.execute("ALTER TABLE orders ADD COLUMN ai_last_read_json TEXT NOT NULL DEFAULT ''")
             conn.execute("UPDATE orders SET ai_last_read_json = ai_original_json WHERE created_by = 'ai'")
+        event_columns = {row["name"] for row in conn.execute("PRAGMA table_info(line_events)")}
+        if "mentions_json" not in event_columns:
+            conn.execute("ALTER TABLE line_events ADD COLUMN mentions_json TEXT NOT NULL DEFAULT ''")
         trip_columns = {row["name"] for row in conn.execute("PRAGMA table_info(trips)")}
         if "executing_fleet" not in trip_columns:
             conn.execute("ALTER TABLE trips ADD COLUMN executing_fleet TEXT NOT NULL DEFAULT ''")
@@ -475,15 +481,41 @@ def audit(
     })
 
 
-def backup() -> Path:
-    """用 SQLite 備份功能另存一份（WAL 模式下直接複製檔案可能不完整）。"""
-    folder = db_path().parent / "backups"
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f"before_reset_{clock._system_now():%Y%m%d_%H%M%S_%f}.db"
-    source, destination = connect(), sqlite3.connect(target)
+DAILY_BACKUP_KEEP = 30  # 每日備份只留最新幾份
+
+
+def backups_dir() -> Path:
+    return db_path().parent / "backups"
+
+
+def _backup_to(target: Path) -> Path:
+    """用 SQLite 備份功能另存一份（WAL 模式下直接複製檔案可能不完整）。
+    先寫到 `.partial` 暫存檔、寫完才改名：備份到一半當機，不會留下一個看起來完整、其實是壞的 .db。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".partial")
+    partial.unlink(missing_ok=True)
+    source, destination = connect(), sqlite3.connect(partial)
     try:
-        source.backup(destination)
-    finally:
-        destination.close()
-        source.close()
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+    except BaseException:
+        partial.unlink(missing_ok=True)  # 寫到一半的不留（關閉之後才刪得掉）
+        raise
+    os.replace(partial, target)
+    return target
+
+
+def backup() -> Path:
+    """重設資料前的備份（`before_reset_….db`）。"""
+    return _backup_to(backups_dir() / f"before_reset_{clock._system_now():%Y%m%d_%H%M%S_%f}.db")
+
+
+def daily_backup(day: date) -> Path:
+    """每日備份 `daily_YYYYMMDD.db`（同一天再跑就蓋掉），只留最新 `DAILY_BACKUP_KEEP` 份；`before_reset_` 的不動。"""
+    target = _backup_to(backups_dir() / f"daily_{day:%Y%m%d}.db")
+    for old in sorted(backups_dir().glob("daily_*.db"), reverse=True)[DAILY_BACKUP_KEEP:]:
+        old.unlink(missing_ok=True)
     return target

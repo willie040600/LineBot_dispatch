@@ -328,7 +328,7 @@
   function renderTags(o) {
     return (o.tags || [])
       .map((tag) => {
-        const cls = TAG_CLASSES[tag] || (tag.startsWith("缺資料") ? "badge-yellow" : tag.startsWith("換司機") ? "badge-orange" : "");
+        const cls = TAG_CLASSES[tag] || (tag.startsWith("缺資料") ? "badge-yellow" : tag.startsWith("另派司機") ? "badge-orange" : "");
         return `<span class="badge ${cls}"${TAG_HINTS[tag] ? ` title="${esc(TAG_HINTS[tag])}"` : ""}>${esc(tag)}</span>`;
       })
       .join("");

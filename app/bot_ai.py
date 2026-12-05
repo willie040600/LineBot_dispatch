@@ -219,6 +219,16 @@ def closest_in_text(value, text):
     return _match_in_text(v, text)[1]
 
 
+# AI 讀出 0 筆、原文卻很像叫車（P0-4）：寫明月/日，又有地點的字或貨量。這種不能只記「沒有讀到訂單」就結案
+STRONG_PLACE = re.compile(f"{PICKUP_WORDS}|{DELIVERY_WORDS}|地點|地址")
+STRONG_QUANTITY = re.compile(r"\d+(?:\.\d+)?\s*(?:才|板(?!橋)|件(?!數)|箱|噸|公斤|公噸|kg|立方|cbm|桶|袋)", re.I)
+
+
+def strong_order_signal(text, today):
+    """原文有明確的叫車訊號：寫明的「月/日」（`explicit_dates`）＋地點的字或貨量。AI 讀出 0 筆時用來決定要不要進收件匣。"""
+    return bool(explicit_dates(text, today)) and bool(STRONG_PLACE.search(text) or STRONG_QUANTITY.search(text))
+
+
 def asus_heading_date(text, today):
     """華碩材積彙總標題上的日期 → YYYY/MM/DD；第一個非空白行不是月/日、或不是真的日期回空字串。
 
@@ -564,6 +574,37 @@ def candidates(block_text, orders, limit=8):
     return [o for _, _, o in scored[:limit]], sure
 
 
+def block_prompt(day: date | None) -> str:
+    """派車配對的提示詞：帶上派車訊息送出那天（P0-5），AI 才知道「明天」是哪天、同一家客戶好幾天時要挑哪一張。"""
+    if day is None:
+        return BLOCK_PROMPT
+    return BLOCK_PROMPT + (f"\n5. 這則派車訊息是 {day:%Y/%m/%d} 送出的；工作內容沒寫日期時，同一家客戶有好幾天的單，"
+                           "選日期離這天最近的。assigned 是 true 的單已經派過司機，沒有把握就不要選。")
+
+
+def prefer_nearest_day(cands: list[dict], day: date | None) -> list[dict]:
+    """同一家客戶在候選單裡有好幾天（P0-5）：只留出車日離 `day`（訊息日）最近的那一天，一樣近時取之後的那天；
+    同一天的都留，沒有日期（或日期認不得）的照留。工作內容寫明日期時呼叫端不用這個（照寫的日期配）。"""
+    if day is None:
+        return cands
+
+    def rank(o: dict) -> tuple[int, bool] | None:
+        try:
+            d = date.fromisoformat(str(o.get("date") or ""))
+        except ValueError:
+            return None
+        return abs((d - day).days), d < day
+
+    def key(o: dict) -> str:
+        return "".join(str(o.get("customer") or "").split())
+
+    best: dict[str, tuple[int, bool]] = {}
+    for o in cands:
+        if (r := rank(o)) is not None:
+            best[key(o)] = min(best.get(key(o), r), r)
+    return [o for o in cands if (r := rank(o)) is None or r == best[key(o)]]
+
+
 def _check_orders_shape(result: dict[str, Any]) -> None:
     """AI 的輸出照 schema 應該每筆都有全部欄位；萬一缺欄位，clean_orders 會 KeyError，先擋下來當作 AI 輸出壞掉。"""
     orders = result.get("orders")
@@ -582,8 +623,8 @@ def read_orders(text: str, role: str, today: date, *, change_dates: bool = True)
     return clean_orders(result, text, role, today, change_dates)
 
 
-def match_dispatch(text: str, open_orders: list[dict]) -> dict[str, Any]:
-    """把調度的派車訊息對到未完成的單。
+def match_dispatch(text: str, open_orders: list[dict], day: date | None = None) -> dict[str, Any]:
+    """把調度的派車訊息對到未完成的單。`day` 是派車訊息送出那天（帶進提示詞；同一家客戶好幾天時挑最近的）。
 
     回傳 `{"matches": [{"order_id": str, "drivers": [str]}], "unmatched": [str]}`；
     unmatched 是沒對到任何單的那一段的第一行。
@@ -597,12 +638,16 @@ def match_dispatch(text: str, open_orders: list[dict]) -> dict[str, Any]:
     for b in blocks:
         body = "\n".join(b["lines"])
         cands, sure = candidates(body, orders)
+        if day is not None and not explicit_dates(body, day):  # 寫明日期就照日期配，不替它挑
+            cands = prefer_nearest_day(cands, day)
         ids = [o["id"] for o in cands if o["id"] in sure]
         rest = [o for o in cands if o["id"] not in sure]
         if rest:
-            shown = "\n".join(json.dumps({k: o.get(k, "") for k in ("id", "date", "time", "customer", "from", "to", "qty")},
+            keys = ("id", "date", "time", "customer", "from", "to", "qty")
+            shown = "\n".join(json.dumps({k: o.get(k, "") for k in keys}
+                                         | ({"assigned": o["assigned"]} if "assigned" in o else {}),
                                          ensure_ascii=False) for o in rest)
-            picked = ai_draft.chat_json(BLOCK_PROMPT, "【工作內容】\n" + body + "\n\n【候選訂單】\n" + shown, BLOCK_SCHEMA)
+            picked = ai_draft.chat_json(block_prompt(day),"【工作內容】\n" + body + "\n\n【候選訂單】\n" + shown, BLOCK_SCHEMA)
             picked_ids = picked.get("order_ids", [])
             if not isinstance(picked_ids, list) or not all(isinstance(i, str) for i in picked_ids):
                 raise ai_draft.AiBadOutput("AI 回傳的 order_ids 格式不對")

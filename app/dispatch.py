@@ -18,6 +18,7 @@ import 時把處理程式註冊到 `ai_jobs.HANDLERS['dispatch']`；處理程式
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date, timedelta
 from typing import Any
@@ -25,25 +26,34 @@ from typing import Any
 from . import ai_jobs, bot_ai, bot_apply, clock, db, drivers, guardrails, service, unassigned
 from .line_send import Outgoing
 
-MATCH_LOOKBACK_DAYS = 2  # 出車日在前天以後的單才拿來配（同舊機器人 openOrdersForAi_）
+# 派車配對的候選單：出車日在訊息日的前 1 天到後 3 天（P0-5；舊機器人是前天以後、不設上限，
+# 同一家客戶下週的單也會被拿來配，小模型常配錯天）。出車日空白的照樣算
+MATCH_LOOKBACK_DAYS = 1
+MATCH_LOOKAHEAD_DAYS = 3
 _FLEET_UNSET = ("未指定", "")
 AUTO_CLOSE_ACTOR = "自動結案（日期已過）"
 UNVERIFIED_NOTE = "未核對即結案"
 
 
 def open_orders_for_matching(conn: sqlite3.Connection, today: date) -> list[dict[str, Any]]:
-    """派車配對時給 AI 看的「還沒結案的單」：沒取消、沒結案，出車日是空的或在前天以後。"""
+    """派車配對時給 AI 看的「還沒結案的單」：沒取消、沒結案，出車日是空的或在 `today`（訊息日）前 1 天到後 3 天。
+
+    `assigned`：這張單已經有派出去、還沒跑完的司機（AI 看得到哪張已派，同一家客戶好幾張時優先配還沒派的）。"""
     marks = ", ".join("?" for _ in service.CLOSED_STATUSES)
+    lives = ", ".join("?" for _ in service.LIVE_TRIP_STATUSES)
     rows = db.rows(
         conn,
-        f"SELECT * FROM orders WHERE status NOT IN ({marks}) "
-        "AND (ship_date IS NULL OR ship_date = '' OR ship_date >= ?) ORDER BY id",
-        (*service.CLOSED_STATUSES, (today - timedelta(days=MATCH_LOOKBACK_DAYS)).isoformat()),
+        f"SELECT o.*, EXISTS (SELECT 1 FROM trips t WHERE t.order_id = o.id AND t.driver != '' "
+        f"AND t.status IN ({lives})) AS assigned FROM orders o WHERE o.status NOT IN ({marks}) "
+        "AND (o.ship_date IS NULL OR o.ship_date = '' OR o.ship_date BETWEEN ? AND ?) ORDER BY o.id",
+        (*service.LIVE_TRIP_STATUSES, *service.CLOSED_STATUSES,
+         (today - timedelta(days=MATCH_LOOKBACK_DAYS)).isoformat(),
+         (today + timedelta(days=MATCH_LOOKAHEAD_DAYS)).isoformat()),
     )
     return [
         {
             "id": str(o["id"]), "date": o["ship_date"] or "", "time": o["pickup_time"], "customer": o["customer"],
-            "from": o["origin"], "to": o["destination"], "qty": o["quantity_text"],
+            "from": o["origin"], "to": o["destination"], "qty": o["quantity_text"], "assigned": bool(o["assigned"]),
         }
         for o in rows
     ]
@@ -102,14 +112,19 @@ def _record_driver(
     # 這則訊息派（或再確認）的司機不是改派的對象：同一則訊息先後派了兩位司機給同一張單，是兩台車，不是第二位把第一位改派掉
     sole = live[0] if len(live) == 1 and not (message_id and live[0]["dispatch_message_id"] == message_id) else None
     previous = ""
+    outgoing: list[Outgoing] = []
     if empty is not None:
         trip_id, seq, how = empty["id"], empty["seq"], "填入待派車次"
         _write_trip(conn, empty, {**stamp, **_fleet_fill(empty, fleet)}, now)
     elif sole is not None:
+        # P0-5：另一則訊息派了另一位司機，看不出是改派還是加一台車：不蓋掉原司機，新增一趟並標
+        # reassigned_via_line（卡片亮「另派司機」），通知提醒對象確認
         previous = sole["driver"]
-        trip_id, seq, how = sole["id"], sole["seq"], f"改派，原司機「{previous}」"
-        _write_trip(conn, sole, {**stamp, **_fleet_fill(sole, fleet), "previous_driver": previous,
-                                 "reassigned_via_line": 1}, now)
+        seq = max((t["seq"] for t in trips), default=0) + 1
+        trip_id = _insert_trip(conn, order, seq, {**stamp, "reassigned_via_line": 1}, fleet, now)
+        how = f"新增車次，原司機「{previous}」那趟保留"
+        outgoing.append(Outgoing("notify", f"{label} 原本派給 {previous}，LINE 又派給 {driver}：已新增一趟、"
+                                           f"{previous} 那趟保留。請確認是改派還是加車，改派記得通知 {previous}"))
     else:
         seq = max((t["seq"] for t in trips), default=0) + 1
         trip_id, how = _insert_trip(conn, order, seq, stamp, fleet, now), "新增車次"
@@ -122,7 +137,6 @@ def _record_driver(
     unverified = not order["verified"] or bool(reds)
     if unverified:
         changes["dispatched_unverified"] = 1
-    outgoing: list[Outgoing] = []
     if reds and not order["red_dispatch_notified"]:
         changes["red_dispatch_notified"] = 1
         outgoing.append(Outgoing("notify", f"{label} 有紅燈但已在 LINE 派給 {driver}，請盡快核對"))
@@ -131,7 +145,7 @@ def _record_driver(
     db.audit(conn, "line_dispatch", bot_apply.BOT_ACTOR,
              f"LINE 派車：車次 #{seq} 派給「{driver}」（{how}）" + ("｜派車時尚未核對" if unverified else ""),
              order_id=order_id, trip_id=trip_id)
-    return f"{label}→{driver}" + (f"（改派，原司機 {previous}）" if previous else ""), outgoing
+    return f"{label}→{driver}" + (f"（另派，原司機 {previous} 那趟保留，請確認）" if previous else ""), outgoing
 
 
 def _live_trips(trips: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -403,22 +417,26 @@ def _close_order_if_done(conn: sqlite3.Connection, order_id: int, unverified: bo
 
 # ---------------------------------------------------------------- AI 工作處理程式
 def handle_dispatch_job(job: dict[str, Any]) -> list[Outgoing]:
-    """AI 把派車訊息對到單，再一次寫進看板（同一個交易：結案工作＋每張單的每位司機）。"""
+    """AI 把派車訊息對到單，再一次寫進看板（同一個交易：結案工作＋每張單的每位司機）。
+
+    候選單的日期範圍以派車訊息送出那天為準（`ai_jobs.message_day`），AI 晚一點才配對也不會漏掉訊息當天的單。"""
     with db.reading() as conn:
-        candidates = open_orders_for_matching(conn, clock.today())
-    result = bot_ai.match_dispatch(job["text"], candidates)  # 要好幾秒，必須在任何寫入交易之外
+        day = ai_jobs.message_day(conn, job["event_id"])
+        candidates = open_orders_for_matching(conn, day)
+    result = bot_ai.match_dispatch(job["text"], candidates, day)  # 要好幾秒，必須在任何寫入交易之外
     missed = [line for line in (result.get("unmatched") or []) if line.strip()]
     items: list[str] = []
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
         if not ai_jobs.finish_in(conn, job["id"], "配對中"):
             return []  # 工作已被別條路徑結案，不重複記錄
+        mentioned = _mention_names(conn, job["event_id"])
         for match in result.get("matches") or []:
             try:
                 order_id = int(match["order_id"])
             except (KeyError, TypeError, ValueError):
                 continue  # AI 編出不存在的單號就略過（同舊機器人）
-            names = _driver_names(conn, match.get("drivers") or [])
+            names = _driver_names(conn, match.get("drivers") or [], mentioned)
             reconfirm_drivers(conn, order_id, names, job["message_id"])
             for name in names or [""]:
                 note, messages = record_dispatch(conn, order_id, name, job["group_role"], job["message_id"])
@@ -429,11 +447,34 @@ def handle_dispatch_job(job: dict[str, Any]) -> list[Outgoing]:
     return outgoing
 
 
-def _driver_names(conn: sqlite3.Connection, raw: list[str]) -> list[str]:
-    """用名單的姓名或別名對回本名；對不到就照原文記（不自動加進名單）。同一位只算一次。"""
+def _mention_names(conn: sqlite3.Connection, event_id: str) -> dict[str, str]:
+    """派車訊息裡 @ 到、而且司機名單有這個 LINE userId 的人：{訊息裡的暱稱（去掉 @）: 名單上的本名}。"""
+    row = db.one(conn, "SELECT mentions_json FROM line_events WHERE event_id = ?", (event_id,))
+    try:
+        mentions = json.loads(row["mentions_json"]) if row and row["mentions_json"] else []
+    except ValueError:
+        return {}
+    found: dict[str, str] = {}
+    for item in mentions if isinstance(mentions, list) else []:
+        driver = drivers.by_user_id(conn, str(item.get("user_id") or "")) if isinstance(item, dict) else None
+        label = str(item.get("text") or "").lstrip("@").strip() if driver else ""
+        if label:
+            found[label] = driver["name"]
+    return found
+
+
+def _driver_names(conn: sqlite3.Connection, raw: list[str], mentioned: dict[str, str] | None = None) -> list[str]:
+    """把訊息裡寫的司機對回本名；對不到就照原文記（不自動加進名單）。同一位只算一次。
+
+    先看 LINE 的 @（`mentioned`，用 userId 對名單，P0-5）：暱稱完全一樣，或暱稱有空白、訊息切段只拿到前半段；
+    再用名單的姓名或別名比對（`drivers.canonical_name`）。"""
+    mentioned = mentioned or {}
     names: list[str] = []
     for name in raw:
-        canonical = drivers.canonical_name(conn, name)
+        key = name.lstrip("@").strip()
+        canonical = (mentioned.get(key)
+                     or next((v for k, v in mentioned.items() if key and k.startswith(key)), "")
+                     or drivers.canonical_name(conn, name))
         if canonical and canonical not in names:
             names.append(canonical)
     return names
@@ -445,4 +486,12 @@ def _result_note(items: list[str], missed: list[str]) -> str:
     return note + ("；沒對到的行：" + "｜".join(missed) if missed else "")
 
 
+def _dispatch_job_failed(conn: sqlite3.Connection, job: dict[str, Any]) -> list[Outgoing]:
+    """`ai_jobs.ON_ERROR['dispatch']`：派車配對失敗滿 3 次變 error。派車訊息放進收件匣並通知提醒對象
+    （`bot_apply.park_event`），不能停在「已排進 AI 配對」讓人以為司機已經記上了。"""
+    reason = f"派車訊息 AI 配對失敗（{str(job['error'])[:80]}）"
+    return bot_apply.park_event(conn, job, f"{reason}，已放進收件匣請人工派車", reason)
+
+
 ai_jobs.HANDLERS["dispatch"] = handle_dispatch_job
+ai_jobs.ON_ERROR["dispatch"] = _dispatch_job_failed

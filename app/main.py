@@ -1,6 +1,9 @@
 """桃園台崧物流「先登錄取號、再發 LINE」內網派車看板 FastAPI 主程式。"""
 from __future__ import annotations
 
+import base64
+import binascii
+import hmac
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -66,6 +69,41 @@ app = FastAPI(
     version="1.5.0",
     lifespan=lifespan,
 )
+
+
+# ---------------------------------------------------------------- 區網密碼（TAISONG_WEB_PASSWORD）
+# 看板預設聽 0.0.0.0，同一個網路的任何電腦都連得到。設了密碼就用瀏覽器內建的帳密視窗（HTTP Basic Auth）擋：
+# 所有寫入（GET/HEAD 以外），以及看得到 LINE 原文、設定、附件、匯出檔的讀取。帳號隨便填，只比對密碼。
+# 沒設密碼就跟以前一樣全部開放（本機自己用、測試）。
+WEB_PASSWORD_ENV = "TAISONG_WEB_PASSWORD"
+PROTECTED_READ_PREFIXES = ("/api/line/", "/api/settings", "/api/attachments", "/api/export/")
+
+
+def _needs_password(request: Request) -> bool:
+    return request.method not in ("GET", "HEAD") or request.url.path.startswith(PROTECTED_READ_PREFIXES)
+
+
+def _password_ok(header: str, password: str) -> bool:
+    scheme, _, encoded = header.partition(" ")
+    if scheme.lower() != "basic" or not encoded:
+        return False
+    try:
+        _user, _, given = base64.b64decode(encoded.strip(), validate=True).decode("utf-8").partition(":")
+    except (binascii.Error, UnicodeDecodeError):
+        return False
+    return hmac.compare_digest(given.encode("utf-8"), password.encode("utf-8"))
+
+
+@app.middleware("http")
+async def lan_basic_auth(request: Request, call_next):
+    password = os.environ.get(WEB_PASSWORD_ENV, "")
+    if password and _needs_password(request) and not _password_ok(request.headers.get("authorization", ""), password):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "需要看板密碼", "code": "web_password_required"},
+            headers={"WWW-Authenticate": 'Basic realm="taisong", charset="UTF-8"'},
+        )
+    return await call_next(request)
 
 
 @app.exception_handler(service.VersionConflictError)

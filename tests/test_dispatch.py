@@ -1,6 +1,7 @@
 """LINE 派車配對（F3）與「已派但未核對」狀態規則測試（全為虛構資料）。"""
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
 import pytest
@@ -157,17 +158,24 @@ def test_forward_without_driver_sets_fleet_only(isolated_db, monkeypatch):
 
 
 # ---------------------------------------------------------------- 改派、補司機、多趟
-def test_reassign_records_previous_driver(big_group):
+def test_another_message_with_another_driver_adds_a_trip_and_keeps_the_first(big_group):
+    """P0-5：另一則訊息派另一位司機，看不出是改派還是加車：原司機那趟保留，新增一趟標 reassigned_via_line，通知確認。"""
+    set_setting("提醒對象ID", BOSS)
     order = make_order()
     send("e-r1", "@測試阿明 測試客戶甲", msg_id="m-r1")
     send("e-r2", "@測試小華 測試客戶甲", msg_id="m-r2")
 
-    [trip] = trips_of(order["id"])
-    assert trip["driver"] == "測試小華" and trip["previous_driver"] == "測試阿明"
-    assert trip["reassigned_via_line"] == 1 and trip["status"] == "dispatched"
-    assert trip["dispatch_message_id"] == "m-r2" and trip["acked_at"] is None
-    assert jobs()[1]["result_note"] == f"對到 {order['order_no']}→測試小華（改派，原司機 測試阿明）"
+    first, second = trips_of(order["id"])
+    assert (first["driver"], first["dispatch_message_id"], first["reassigned_via_line"]) == ("測試阿明", "m-r1", 0)
+    assert (second["driver"], second["seq"], second["status"]) == ("測試小華", 2, "dispatched")
+    assert second["reassigned_via_line"] == 1 and second["previous_driver"] == ""  # 原司機沒有被取消
+    assert second["dispatch_message_id"] == "m-r2" and second["acked_at"] is None
+    assert jobs()[1]["result_note"] == f"對到 {order['order_no']}→測試小華（另派，原司機 測試阿明 那趟保留，請確認）"
     assert get_order(order["id"])["status"] == "dispatched_unacked"
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert push["target"] == BOSS and push["text"] == (
+        f"{order['order_no']} 原本派給 測試阿明，LINE 又派給 測試小華：已新增一趟、測試阿明 那趟保留。"
+        "請確認是改派還是加車，改派記得通知 測試阿明")
 
 
 def test_same_driver_again_changes_nothing(big_group):
@@ -269,13 +277,12 @@ def test_red_light_dispatch_notifies_once(big_group):
     send("e-red2", "@測試小華 測試客戶甲")
 
     after = get_order(order["id"])
-    [trip] = trips_of(order["id"])
-    assert trip["driver"] == "測試小華" and trip["previous_driver"] == "測試阿明"  # 兩次都照樣記錄
+    assert [t["driver"] for t in trips_of(order["id"])] == ["測試阿明", "測試小華"]  # 兩次都照樣記錄
     assert after["dispatched_unverified"] == 1 and after["red_dispatch_notified"] == 1
     assert after["status"] == "dispatched_unacked" and after["verified"] == 0
-    pushes = [m for m in outbox() if m["kind"] == "push"]
-    assert [(m["target"], m["text"]) for m in pushes] == [
-        (BOSS, f"{order['order_no']} 有紅燈但已在 LINE 派給 測試阿明，請盡快核對")]
+    pushes = [m["text"] for m in outbox() if m["kind"] == "push"]
+    assert [t for t in pushes if "紅燈" in t] == [f"{order['order_no']} 有紅燈但已在 LINE 派給 測試阿明，請盡快核對"]
+    assert len(pushes) == 2 and "LINE 又派給 測試小華" in pushes[1]  # 另派的確認通知（P0-5），不是第二次紅燈通知
 
 
 def test_verified_order_with_a_red_light_is_flagged_and_stays_in_dispatched_column(big_group):
@@ -297,7 +304,7 @@ def test_dispatch_record_returns_notify_only_for_first_red_dispatch(big_group):
     note, out = record(order["id"], "測試阿明", message_id="m-1")
     assert [(o.kind, o.text) for o in out] == [
         ("notify", f"{order['order_no']} 有紅燈但已在 LINE 派給 測試阿明，請盡快核對")]
-    assert record(order["id"], "測試小華", message_id="m-2")[1] == []
+    assert ["紅燈" in o.text for o in record(order["id"], "測試小華", message_id="m-2")[1]] == [False]  # 只剩另派確認
 
 
 # ---------------------------------------------------------------- 取消／結案的單不動
@@ -387,8 +394,10 @@ def test_open_orders_for_matching_filters_and_shape(isolated_db):
     today = clock.today()
     keep = make_order(pickup_time="09:00", quantity_text="4 件／9,495 KG")
     undated = make_order(customer="無日期單", ship_date="")
-    edge = make_order(customer="兩天前單", ship_date=days_ago(2))
-    old = make_order(customer="太舊的單", ship_date=days_ago(3))
+    edge = make_order(customer="昨天的單", ship_date=days_ago(1))
+    old = make_order(customer="太舊的單", ship_date=days_ago(2))
+    ahead = make_order(customer="三天後單", ship_date=days_ago(-3))
+    far = make_order(customer="太遠的單", ship_date=days_ago(-4))
     cancelled = make_order(customer="取消單")
     closed = make_order(customer="結案單")
     for order, status in ((cancelled, "cancelled"), (closed, "completed")):
@@ -397,12 +406,15 @@ def test_open_orders_for_matching_filters_and_shape(isolated_db):
 
     with db.reading() as conn:
         found = dispatch.open_orders_for_matching(conn, today)
-    assert [o["id"] for o in found] == [str(keep["id"]), str(undated["id"]), str(edge["id"])]
-    assert str(old["id"]) not in [o["id"] for o in found]
+    assert [o["id"] for o in found] == [str(keep["id"]), str(undated["id"]), str(edge["id"]), str(ahead["id"])]
+    assert str(old["id"]) not in [o["id"] for o in found] and str(far["id"]) not in [o["id"] for o in found]
     assert found[0] == {
         "id": str(keep["id"]), "date": today.isoformat(), "time": "09:00", "customer": "測試客戶甲",
-        "from": "測試甲倉", "to": "測試乙倉", "qty": "4 件／9,495 KG",
+        "from": "測試甲倉", "to": "測試乙倉", "qty": "4 件／9,495 KG", "assigned": False,
     }
+    record(keep["id"], "測試阿明")
+    with db.reading() as conn:
+        assert dispatch.open_orders_for_matching(conn, today)[0]["assigned"] is True  # 已派過司機
     assert found[1]["date"] == ""  # 沒有日期的單也要能配（日期可能還沒補）
 
 
@@ -432,7 +444,7 @@ def test_nonexistent_order_id_from_ai_is_skipped_silently(big_group, monkeypatch
     order = make_order()
     with db.transaction() as conn:
         assert dispatch.record_dispatch(conn, 99999, "測試阿明", "大車", "m-x") == ("", [])
-    monkeypatch.setattr(bot_ai, "match_dispatch", lambda text, open_orders: {
+    monkeypatch.setattr(bot_ai, "match_dispatch", lambda text, open_orders, day=None: {
         "matches": [{"order_id": "99999", "drivers": ["測試阿明"]},
                     {"order_id": str(order["id"]), "drivers": ["測試阿明"]}],
         "unmatched": []})
@@ -440,7 +452,7 @@ def test_nonexistent_order_id_from_ai_is_skipped_silently(big_group, monkeypatch
     [job] = jobs()
     assert job["status"] == "done" and job["result_note"] == f"對到 {order['order_no']}→測試阿明"
 
-    monkeypatch.setattr(bot_ai, "match_dispatch", lambda text, open_orders: {
+    monkeypatch.setattr(bot_ai, "match_dispatch", lambda text, open_orders, day=None: {
         "matches": [{"order_id": "99999", "drivers": ["測試阿明"]}], "unmatched": []})
     send("e-ghost2", "@測試阿明 測試客戶甲")
     assert jobs()[1]["result_note"] == "沒對到單"
@@ -508,14 +520,20 @@ def test_dispatcher_reply_uses_reply_token_and_event_time(isolated_db, monkeypat
     assert [(j["type"], j["group_role"]) for j in jobs()] == [("dispatch", "小車")]
 
 
-def test_message_without_user_id_but_with_at_is_dispatch(big_group):
+def test_message_without_user_id_but_with_at_goes_to_the_inbox(big_group):
+    """P0-5：電腦版 LINE 沒帶 userId，分不出是不是派車人：不排 AI、不自動記司機，進收件匣並通知提醒對象。"""
+    set_setting("提醒對象ID", BOSS)
     with_at = text_event("e-noid", "@測試阿明 測試客戶甲")
     with_at["source"].pop("userId")
     without_at = text_event("e-noid2", "好的，一般聊天")
     without_at["source"].pop("userId")
     ingest(with_at, without_at)
-    assert [(j["event_id"], j["type"]) for j in jobs()] == [("e-noid", "dispatch")]
-    assert [m["text"] for m in outbox()] == ["✅ 收到派車訊息（1 位司機），配對中"]
+    assert jobs() == []
+    row = line_ingest.get_event("e-noid")
+    assert row["status"] == "pending" and "沒有發話人 ID" in row["note"]
+    [push] = outbox()
+    assert push["kind"] == "push" and push["text"] == (
+        "大車群有 @ 司機的訊息但 LINE 沒給發話人 ID，沒有自動記派車，請到收件匣確認：「@測試阿明 測試客戶甲」")
 
 
 def test_non_dispatcher_text_is_not_a_dispatch(big_group):
@@ -531,3 +549,89 @@ def test_duplicate_event_enqueues_one_dispatch_job(big_group):
     ingest(event)
     assert ingest(event)["duplicates"] == 1
     assert len(jobs()) == 1
+
+
+# ---------------------------------------------------------------- P0-5：訊息日、同客戶多天、@ 的 userId、配對失敗
+def test_prefer_nearest_day_keeps_only_the_closest_day_per_customer():
+    day = clock.today()
+    iso = lambda n: (day + timedelta(days=n)).isoformat()  # noqa: E731
+    cands = [
+        {"id": "1", "customer": "測試客戶甲", "date": iso(-1)},
+        {"id": "2", "customer": "測試客戶甲", "date": iso(1)},  # 一樣近（差一天）：取之後的那天
+        {"id": "3", "customer": "測試客戶甲", "date": iso(3)},
+        {"id": "4", "customer": "測試客戶乙", "date": iso(2)},  # 別家客戶不受影響
+        {"id": "5", "customer": "測試客戶甲", "date": ""},  # 沒日期的照留
+    ]
+    assert [o["id"] for o in bot_ai.prefer_nearest_day(cands, day)] == ["2", "4", "5"]
+    assert bot_ai.prefer_nearest_day(cands, None) == cands
+
+
+def test_dispatch_prompt_carries_the_message_day_and_the_assigned_flag(isolated_db, monkeypatch):
+    set_role(GROUP, "大車")
+    set_setting("派車人ID", DISPATCHER)
+    make_order(customer="測試光電 一廠")
+    make_order(customer="測試光電 二廠")
+    calls = fake_ai(monkeypatch, [{"order_ids": []}])
+    with clock.at("2026-12-03T18:00:00"):
+        ingest(text_event("e-day", "@測試阿明 測試光電", user=DISPATCHER))
+    with clock.at("2026-12-04T08:00:00"):
+        run_jobs()
+    system, user, _schema = calls[0]
+    assert "這則派車訊息是 2026/12/03 送出的" in system
+    assert '"assigned": false' in user
+
+
+def test_same_customer_on_two_days_only_the_nearest_day_is_shown_to_the_ai(big_group, monkeypatch):
+    today = clock.today()
+    near = make_order(customer="測試晨光鏡業", ship_date=today.isoformat())
+    later = make_order(customer="測試晨光鏡業", ship_date=(today + timedelta(days=2)).isoformat())
+    calls = fake_ai(monkeypatch, [{"order_ids": [str(near["id"]), str(later["id"])]}])
+    send("e-near", "@測試阿明 測試晨光鏡業")
+    _system, user, _schema = calls[0]
+    assert f'"id": "{near["id"]}"' in user and f'"id": "{later["id"]}"' not in user
+    assert [t["driver"] for t in trips_of(near["id"])] == ["測試阿明"]
+    assert trips_of(later["id"]) == []  # AI 選了不在候選裡的單也不收
+
+
+def test_a_written_date_is_matched_as_written_not_to_the_nearest_day(big_group, monkeypatch):
+    today = clock.today()
+    near = make_order(customer="測試晨光鏡業", ship_date=today.isoformat())
+    later_day = today + timedelta(days=2)
+    later = make_order(customer="測試晨光鏡業", ship_date=later_day.isoformat())
+    calls = fake_ai(monkeypatch, [{"order_ids": [str(later["id"])]}])
+    send("e-dated", f"@測試阿明 {later_day.month}/{later_day.day} 測試晨光鏡業")
+    _system, user, _schema = calls[0]
+    assert f'"id": "{near["id"]}"' in user and f'"id": "{later["id"]}"' in user  # 寫明日期：兩天都給 AI 看
+    assert [t["driver"] for t in trips_of(later["id"])] == ["測試阿明"]
+
+
+def test_mention_user_id_maps_to_the_roster_name(big_group):
+    with db.transaction() as conn:
+        drivers.ensure(conn, "王大明", "Udriver-wang")
+    order = make_order()
+    event = text_event("e-mention", "@阿明哥 測試客戶甲", user=DISPATCHER)
+    event["message"]["mention"] = {"mentionees": [{"index": 0, "length": 4, "userId": "Udriver-wang", "type": "user"}]}
+    ingest(event)
+    with db.reading() as conn:
+        stored = db.one(conn, "SELECT mentions_json FROM line_events WHERE event_id = 'e-mention'")["mentions_json"]
+    assert json.loads(stored) == [{"user_id": "Udriver-wang", "text": "@阿明哥"}]
+    run_jobs()
+    [trip] = trips_of(order["id"])
+    assert trip["driver"] == "王大明"  # LINE 暱稱「阿明哥」不在名單上，用 userId 對回本名
+
+
+def test_dispatch_job_that_keeps_failing_goes_to_the_inbox(isolated_db, monkeypatch):
+    set_role(GROUP, "大車")
+    set_setting("派車人ID", DISPATCHER)
+    set_setting("提醒對象ID", BOSS)
+    make_order()
+    make_order(customer="測試客戶甲 二廠")
+    fake_ai(monkeypatch, [ValueError("壞輸出")] * 3)
+    ingest(text_event("e-dfail", "@測試阿明 測試客戶", user=DISPATCHER))
+    run_jobs()
+    [job] = jobs()
+    assert job["status"] == "error"
+    row = line_ingest.get_event("e-dfail")
+    assert row["status"] == "pending" and "派車訊息 AI 配對失敗" in row["note"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert "派車訊息 AI 配對失敗" in push["text"] and "「@測試阿明 測試客戶」" in push["text"]

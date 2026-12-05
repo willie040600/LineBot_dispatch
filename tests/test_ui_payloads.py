@@ -47,9 +47,9 @@ def tags_of(client: TestClient, order_id: int) -> list[str]:
 def test_hydrated_order_tags(client):
     order = make_order(urgent=True, missing_fields="取貨地點、貨量", created_by="ai")
     line_dispatch(order["id"], "測試阿明")
-    line_dispatch(order["id"], "測試小華")  # 改派
+    line_dispatch(order["id"], "測試小華")  # 另一則訊息派另一位司機（另派）
 
-    expected = ["急單", "缺資料：取貨地點、貨量", "尚未核對", "換司機，請確認原司機已知道", "AI 建單"]
+    expected = ["急單", "缺資料：取貨地點、貨量", "尚未核對", service.REASSIGNED_TAG, "AI 建單"]
     assert tags_of(client, order["id"]) == expected
     listed = {o["id"]: o for o in client.get("/api/orders").json()["orders"]}
     assert listed[order["id"]]["tags"] == expected
@@ -78,17 +78,17 @@ def test_reassigned_tag_is_not_shown_on_a_finished_order(client, status):
     order = make_order()
     line_dispatch(order["id"], "測試阿明")
     line_dispatch(order["id"], "測試小華")
-    assert "換司機，請確認原司機已知道" in tags_of(client, order["id"])
+    assert service.REASSIGNED_TAG in tags_of(client, order["id"])
     set_order(order["id"], status=status)
-    assert "換司機，請確認原司機已知道" not in tags_of(client, order["id"])
+    assert service.REASSIGNED_TAG not in tags_of(client, order["id"])
 
 
 def test_reassigned_tag_needs_a_reassigned_trip(client):
     order = make_order()
     line_dispatch(order["id"], "測試阿明")
-    assert "換司機，請確認原司機已知道" not in tags_of(client, order["id"])
+    assert service.REASSIGNED_TAG not in tags_of(client, order["id"])
     line_dispatch(order["id"], "測試小華")
-    assert "換司機，請確認原司機已知道" in tags_of(client, order["id"])
+    assert service.REASSIGNED_TAG in tags_of(client, order["id"])
 
 
 # ---------------------------------------------------------------- 已取消

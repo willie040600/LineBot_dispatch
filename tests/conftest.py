@@ -13,6 +13,7 @@ import pytest
 # 測試不能讀到這台電腦真正的 local_settings.env（裡面可能有 LINE 金鑰）：app.main 一 import 就會讀它，
 # 所以在任何測試 import app 之前，先把路徑指到一個不存在的檔案。
 os.environ["TAISONG_LOCAL_SETTINGS"] = os.path.join(os.path.dirname(__file__), "no_such_local_settings.env")
+os.environ.pop("TAISONG_WEB_PASSWORD", None)  # 看板密碼只在 test_web_auth.py 裡自己設
 
 from app import ai_draft, clock, db, line_send
 
@@ -20,7 +21,7 @@ GROUP = "Cgroup-test"
 USER = "Utest-user"
 
 _LINE_ENV = ("LINE_RELAY_URL", "LINE_RELAY_KEY", "LINE_POLL_SECONDS", "LINE_CHANNEL_ACCESS_TOKEN")
-_next_ts = [1765000000000]
+_next_ts = [0]  # 同一個測試裡事件時間的遞增量（毫秒），每個測試歸零
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +32,12 @@ def _fresh_event_failures():
     line_ingest._event_failures.clear()
     yield
     line_ingest._event_failures.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_event_clock():
+    _next_ts[0] = 0
+    yield
 
 
 @pytest.fixture(autouse=True)
@@ -52,10 +59,12 @@ def isolated_db(tmp_path, monkeypatch):
 
 
 def _timestamp(ts_ms: int | None) -> int:
+    """事件的 LINE 時間：沒指定就跟著 `clock`（`clock.at` 設的時間或真的現在），同一個測試裡每則再往後 1 秒。
+    訊息日（「明天」這類相對日期的基準，`clock.day_of`）因此就是測試設的那天。"""
     if ts_ms is not None:
         return ts_ms
     _next_ts[0] += 1000
-    return _next_ts[0]
+    return int(clock.now().timestamp() * 1000) + _next_ts[0]
 
 
 def _message_event(eid: str, message: dict, source: dict, ts_ms: int | None) -> dict:

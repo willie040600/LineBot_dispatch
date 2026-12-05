@@ -398,8 +398,9 @@ FAIL_TEXT = "Excel「日報.xlsx」讀不到「設定」寫的欄位名稱，請
 def test_missing_columns_notifies_and_creates_nothing(asus_db, monkeypatch):
     configure(華碩客戶欄="找不到的欄")
     result = post_excel(monkeypatch, "e1", day_one())
-    assert result["auto"] == 1 and orders() == []
-    assert event_row("e1")["note"].startswith("Excel：找不到欄位")
+    assert result["pending"] == 1 and orders() == []  # P0-4：讀不到的 Excel 進收件匣，原檔存成附件
+    row = event_row("e1")
+    assert row["note"].startswith("Excel：找不到欄位") and row["attachment_id"] is not None
     assert [(o["kind"], o["text"]) for o in outbox()] == [("notify", FAIL_TEXT)]
 
 
@@ -422,7 +423,7 @@ def test_old_xls_notifies_to_save_as_xlsx(asus_db, monkeypatch):
 def test_corrupt_xlsx_notifies_without_raising(asus_db, monkeypatch):
     post_excel(monkeypatch, "e1", b"PK\x03\x04 this is not really a workbook")
     assert orders() == [] and [o["text"] for o in outbox()] == [FAIL_TEXT]
-    assert event_row("e1")["status"] == "auto"
+    assert event_row("e1")["status"] == "pending" and event_row("e1")["attachment_id"] is not None
 
 
 def test_download_failure_notifies(asus_db, monkeypatch):
@@ -430,12 +431,14 @@ def test_download_failure_notifies(asus_db, monkeypatch):
     assert orders() == []
     [msg] = outbox()
     assert msg["kind"] == "notify" and "日報.xlsx" in msg["text"] and "HTTP 500" in msg["text"]
-    assert event_row("e1")["status"] == "auto"
+    row = event_row("e1")
+    assert row["status"] == "pending" and row["attachment_id"] is None
+    assert row["note"] == "Excel：沒有下載到檔案；LINE 附件下載失敗（HTTP 500），請到群組查看原檔"
 
 
 def test_no_media_fetched_notifies(asus_db):
     result = line_ingest.ingest_line_events([file_event("e1", "日報.xlsx", group=ASUS_GROUP)], fetch_media=False)
-    assert result["auto"] == 1 and orders() == []
+    assert result["pending"] == 1 and orders() == []
     [msg] = outbox()
     assert msg["kind"] == "notify" and "日報.xlsx" in msg["text"] and "未下載" in msg["text"]
 
@@ -457,10 +460,10 @@ def test_unexpected_error_while_reading_notifies_and_is_not_retried(asus_db, mon
     monkeypatch.setattr(asus_excel, "read_trips", boom)
     caplog.set_level(logging.WARNING)
     result = post_excel(monkeypatch, "e1", day_one(), group=group, user=user)
-    assert result["processed_ids"] == ["e1"] and result["failed_ids"] == [] and result["auto"] == 1
+    assert result["processed_ids"] == ["e1"] and result["failed_ids"] == [] and result["pending"] == 1
     assert orders() == []
     row = event_row("e1")
-    assert row["status"] == "auto" and "RuntimeError" in row["note"] and "secret" not in row["note"]
+    assert row["status"] == "pending" and "RuntimeError" in row["note"] and "secret" not in row["note"]
     assert [(o["kind"], o["text"]) for o in outbox()] == [("notify", FAIL_TEXT)]
     logged = " ".join(r.getMessage() for r in caplog.records)
     assert "RuntimeError" in logged and "secret" not in logged  # 只記例外類別，不記內容

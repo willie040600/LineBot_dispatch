@@ -215,6 +215,9 @@ def _hydrate_order(conn: sqlite3.Connection, row: dict[str, Any], include_audit:
     return order
 
 
+REASSIGNED_TAG = "另派司機，請確認改派還是加車"
+
+
 def _order_tags(order: dict[str, Any], trips: list[dict[str, Any]]) -> list[str]:
     """卡片上的提示標籤（順序固定）。「尚未核對」只看 dispatched_unverified 且沒核對：
     已核對、卻因為紅燈而被標上 dispatched_unverified 的單，不是尚未核對。"""
@@ -225,9 +228,10 @@ def _order_tags(order: dict[str, Any], trips: list[dict[str, Any]]) -> list[str]
         tags.append(f"缺資料：{order['missing_fields'].strip()}")
     if order.get("dispatched_unverified") and not order["verified"]:
         tags.append("尚未核對")
-    # 單已經結案（完成、封存或取消），就沒有「請確認原司機已知道」的事了
+    # LINE 另一則訊息又派了另一位司機（`dispatch._record_driver` 新增一趟、原司機保留）：要人確認是改派還是加車。
+    # 單已經結案（完成、封存或取消），就沒有要確認的事了
     if order["status"] not in CLOSED_STATUSES and any(t.get("reassigned_via_line") for t in trips):
-        tags.append("換司機，請確認原司機已知道")
+        tags.append(REASSIGNED_TAG)
     if order.get("created_by") == "ai":
         tags.append("AI 建單")
     return tags

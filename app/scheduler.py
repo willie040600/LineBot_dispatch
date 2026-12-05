@@ -8,7 +8,7 @@
 `tick(now)` 的規則：
 * 今天還沒跑過（看 `scheduler_runs`），而且 `時間 ≤ now < 時間 + 10 分鐘` → 執行並記錄。
 * 時間已經過了 10 分鐘還沒跑 → 只記錄、不執行：錯過的**不補發**（電腦關機的時候，不能開機才收到昨晚的提醒）。
-  例外是 `CATCH_UP_JOBS`（自動結案、清理）：它們不發任何訊息、重跑也安全，今天還沒跑而且時間已過，
+  例外是 `CATCH_UP_JOBS`（自動結案、清理、每日備份）：它們不發任何訊息、重跑也安全，今天還沒跑而且時間已過，
   就在開機後第一次檢查時補跑（不套 10 分鐘的視窗）。筆電夜裡睡眠，03:00 的工作才不會永遠不跑。
 * 工作丟例外 → 寫 log，仍然記成今天已跑（壞掉的工作不會每 30 秒重試一次）。
 * 只在平日的工作（`weekdays_only`）和只在週日的清理，遇到不該跑的日子也記成「處理過了」，不會晚一點又跑起來。
@@ -45,6 +45,11 @@ def _auto_close(today: date) -> None:
         logger.info("自動結案：%s 趟車次（日期已過）", closed)
 
 
+def _backup(today: date) -> None:
+    target = db.daily_backup(today)
+    logger.info("每日備份：%s", target.name)
+
+
 JOBS: list[tuple[str, str, bool, Job]] = [
     ("remind_today", "時間_今日未派", False, reminders.remind_today),
     ("snapshot", "時間_收單快照", False, _capture_snapshot),
@@ -53,11 +58,12 @@ JOBS: list[tuple[str, str, bool, Job]] = [
     ("daily_summary", "時間_每日總表", False, reminders.daily_summary),
     ("auto_close", "03:00", False, _auto_close),
     ("cleanup", "03:10", False, reminders.cleanup),
+    ("backup", "03:20", False, _backup),
 ]
 # 只在某一天跑的工作：名稱 → weekday()（週日 = 6）。其他日子照樣記成處理過了。
 WEEKLY_JOBS = {"cleanup": SUNDAY}
 # 錯過了也要補跑的工作（同一天之內）：不發訊息、重跑也安全。提醒類的工作一律不補發（spec 5.11）。
-CATCH_UP_JOBS = {"auto_close", "cleanup"}
+CATCH_UP_JOBS = {"auto_close", "cleanup", "backup"}
 
 
 # ---------------------------------------------------------------- 一次檢查

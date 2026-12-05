@@ -122,13 +122,21 @@ def needs_check(missing: list[str] | None) -> bool:
 
 
 def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
-    """AI 讀單 → 一則訊息有幾趟就建幾張單（共用同一個 source_message_id），全部在同一個交易裡。"""
-    result = bot_ai.read_orders(job["text"], job["group_role"], clock.today())
+    """AI 讀單 → 一則訊息有幾趟就建幾張單（共用同一個 source_message_id），全部在同一個交易裡。
+
+    「今天」是訊息送出那天（`ai_jobs.job_day`）：本機 AI 晚上沒開、隔天才讀，「明天」仍是訊息隔天，不是讀的隔天。"""
+    day = ai_jobs.job_day(job)
+    result = bot_ai.read_orders(job["text"], job["group_role"], day)
     trips = result.get("orders") or []
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
         if not ai_jobs.finish_in(conn, job["id"], "沒有讀到訂單" if not trips else "建單中"):
             return []  # 工作已被別條路徑結案，不重複建單
+        if not trips and bot_ai.strong_order_signal(job["text"], day):
+            # P0-4：AI 讀出 0 筆，原文卻有月/日＋地點或貨量：不能只記「沒有讀到」就結案，進收件匣請人看
+            note = "AI 讀出 0 筆，但原文有日期和地點／貨量，已放進收件匣請人工轉單"
+            conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", (note, job["id"]))
+            return park_event(conn, job, note, "AI 讀單讀出 0 筆，但訊息看起來是叫車")
         verify = verify_options(conn)
         order_nos = []
         for x in trips:
@@ -152,6 +160,25 @@ def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
             conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?",
                          ("建單 " + "、".join(order_nos), job["id"]))
     return outgoing
+
+
+def park_event(conn: sqlite3.Connection, job: dict[str, Any], note: str, why: str) -> list[Outgoing]:
+    """機器人處理不了的訊息放進收件匣：事件從 auto 改成 pending、備註寫明原因，並通知提醒對象（附原文前 60 字）。
+
+    只動還在 auto 的事件：人已經處理過（轉單、忽略…）的不翻回收件匣，也不通知「請到收件匣處理」。"""
+    cursor = conn.execute("UPDATE line_events SET status = 'pending', note = ? WHERE event_id = ? AND status = 'auto'",
+                          (note, job["event_id"]))
+    if cursor.rowcount == 0:
+        return []
+    quoted = " ".join(str(job["text"] or "").split())[:60]
+    return [Outgoing("notify", f"{why}，已放進收件匣請人工處理：「{quoted}」")]
+
+
+def _order_job_failed(conn: sqlite3.Connection, job: dict[str, Any]) -> list[Outgoing]:
+    """`ai_jobs.ON_ERROR['order']`：讀單失敗滿 3 次變 error。叫車訊息不能停在「已排進 AI 讀單」讓人以為還在處理：
+    放進收件匣並通知提醒對象（`park_event`）。人到收件匣轉單後若又按重試，重試建出的單要人看一下（已知限制）。"""
+    reason = f"AI 讀單失敗（{str(job['error'])[:80]}）"
+    return park_event(conn, job, f"{reason}，已放進收件匣請人工轉單", reason)
 
 
 # ---------------------------------------------------------------- 【異動】【取消】（F7）
@@ -195,6 +222,7 @@ def cancel_orders(conn: sqlite3.Connection, orders: list[dict[str, Any]]) -> tup
     cancelled: list[str] = []
     skipped: list[str] = []
     outgoing: list[Outgoing] = []
+    undriven: list[str] = []  # 還沒派司機就取消的：合併成一則通知，提醒對象才知道看板上少了哪幾張
     for order in orders:
         label = order["order_no"]
         if order["status"] in service.CLOSED_STATUSES:
@@ -211,7 +239,68 @@ def cancel_orders(conn: sqlite3.Connection, orders: list[dict[str, Any]]) -> tup
         cancelled.append(label)
         if names := open_trip_drivers(conn, order["id"]):
             outgoing.append(Outgoing("notify", f"{label} 已取消，原本派給 {'、'.join(names)}，記得通知司機"))
+        else:
+            undriven.append(f"{label} {order['customer']}".strip())
+    if undriven:
+        outgoing.append(Outgoing("notify", f"LINE【取消】已取消 {'、'.join(undriven)}（還沒派司機）"))
     return cancelled, skipped, outgoing
+
+
+# 【取消】寫了這些字才算整批取消（原訊息有好幾張單、又沒點名哪一張時）
+_CANCEL_ALL_RE = re.compile("全部|整批|全數")
+CANCEL_WHICH_HINT = "原訊息有好幾張單，請在原訊息按「回覆」寫【取消】＋客戶名稱或日期（全部都取消請寫「全部取消」）"
+
+
+def pick_cancel_targets(orders: list[dict[str, Any]], text: str, today: date) -> list[dict[str, Any]] | None:
+    """回覆原訊息的【取消】要取消哪幾張（原訊息建了好幾張單時，只取消有點名的）；全對不到回 None，一張都不要動。
+
+    原單只有一張（只算還沒結案的；結案的照樣交給 `cancel_orders` 記成略過）就是它。好幾張時依序找：
+    1. 客戶全名（去掉空白）寫在【取消】裡；
+    2. 派車配對的「確定」規則（`bot_ai.candidates` 的 sure：某張單獨有的三個字以上名稱）；
+    3. 客戶名稱的片段（`bot_ai.order_tokens`，含前兩個字）只對到一張；
+    再用寫明的月/日篩：有寫日期，就只留取貨或交貨日期是那天的（沒點名客戶時，從全部原單裡篩）。
+    寫了「全部／整批／全數」就全部取消。
+    """
+    if sum(o["status"] not in service.CLOSED_STATUSES for o in orders) <= 1:
+        return list(orders)
+    flat = _norm_customer(text)
+    if _CANCEL_ALL_RE.search(flat):
+        return list(orders)
+    named = [o for o in orders if (name := _norm_customer(o["customer"])) and name in flat]
+    if not named:
+        shown = [{"id": str(o["id"]), "customer": o["customer"]} for o in orders]
+        _, sure = bot_ai.candidates(text, shown, limit=len(shown))
+        named = [o for o in orders if str(o["id"]) in sure]
+    if not named:
+        hits = [o for o in orders if any(part in flat for part in bot_ai.order_tokens({"customer": o["customer"]})[0])]
+        named = hits if len(hits) == 1 else []
+    days = {day.isoformat() for day, _, _ in bot_ai.explicit_dates(text, today, skip_slash_quantity=True)}
+    if days:
+        named = [o for o in (named or orders) if o["ship_date"] in days or o["delivery_date"] in days]
+    return named or None
+
+
+def cancel_from_reply(
+    conn: sqlite3.Connection, orders: list[dict[str, Any]], text: str, today: date
+) -> tuple[str, list[Outgoing], list[str], bool]:
+    """回覆原訊息的【取消】：只取消有點名的單（`pick_cancel_targets`）。
+
+    回傳 (line_events.note, 要發的通知, 取消的單號, 沒寫是哪一張)。沒寫是哪一張時一張都不動，
+    通知提醒對象（附【取消】原文前 60 字），呼叫端把事件放進收件匣。`today` 是訊息送出那天（寫「12/5」時算年份用）。
+    """
+    targets = pick_cancel_targets(orders, text, today)
+    if targets is None:
+        listed = "、".join(f"{o['order_no']} {o['customer']}".strip() for o in orders)
+        quoted = " ".join(text.split())[:60]
+        note = f"取消：原訊息有 {len(orders)} 張單（{listed}），沒寫是哪一張，一張都沒取消，已放進收件匣請人工處理"
+        return note, [Outgoing("notify", f"回覆原訊息寫的【取消】沒寫是哪一張：原訊息有 {len(orders)} 張單（{listed}），"
+                                         f"一張都沒取消。請到收件匣處理：「{quoted}」")], [], True
+    cancelled, skipped, outgoing = cancel_orders(conn, targets)
+    note = cancel_note(cancelled, skipped)
+    picked = {o["id"] for o in targets}
+    if kept := [o["order_no"] for o in orders if o["id"] not in picked]:
+        note += "；沒點名、沒動：" + "、".join(kept)
+    return note, outgoing, cancelled, False
 
 
 def cancel_note(cancelled: list[str], skipped: list[str]) -> str:
@@ -244,12 +333,13 @@ def handle_change_job(job: dict[str, Any]) -> list[Outgoing]:
 def _apply_change(job: dict[str, Any], ids: list[int], text: str, *, waiting: bool = False) -> list[Outgoing]:
     """AI 讀 `text`、把結果套到 `ids` 這幾張單。`waiting`：這是等原訊息讀完才處理的【異動】，結果也寫回事件的備註。"""
     single = len(ids) == 1
+    today = ai_jobs.job_day(job)  # 【異動】送出那天：「延後一天」「12/5」的年份以它為準
     # 異動寫明的日期（Minor 12）：只有一張原單時，讀單那一步就蓋到結果上；好幾張時只給異動裡點名的客戶（下面）
-    results = bot_ai.read_orders(text, job["group_role"], clock.today(), change_dates=single).get("orders") or []
-    shifts = bot_ai.relative_date_shift(text, clock.today())  # 「提貨延後一天」：AI 不會算日期，用規則算
+    results = bot_ai.read_orders(text, job["group_role"], today, change_dates=single).get("orders") or []
+    shifts = bot_ai.relative_date_shift(text, today)  # 「提貨延後一天」：AI 不會算日期，用規則算
     shift_words = bot_ai.has_shift_verb(text)
     change = bot_ai.split_change(text)[1] or ""
-    written_dates, _ = bot_ai.change_explicit_dates(change, clock.today())
+    written_dates, _ = bot_ai.change_explicit_dates(change, today)
     flat_change = _norm_customer(change)
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
@@ -542,10 +632,9 @@ def _handle_waiting_change_job(job: dict[str, Any]) -> list[Outgoing]:
         orders = orders_by_source(conn, quoted)  # 在寫入交易裡再找一次，取消的對象以這一刻為準
         if not orders:
             return _park_in_inbox(conn, job, quoted, label)
-        cancelled, skipped, outgoing = cancel_orders(conn, orders)
-        note = cancel_note(cancelled, skipped)
+        note, outgoing, _, unclear = cancel_from_reply(conn, orders, job["text"], ai_jobs.message_day(conn, job["event_id"]))
         conn.execute("UPDATE ai_jobs SET result_note = ? WHERE id = ?", (note, job["id"]))
-        _set_event_note(conn, job["event_id"], note)
+        _set_event_note(conn, job["event_id"], note, status="pending" if unclear else "")
     return outgoing
 
 
@@ -600,3 +689,4 @@ def _notices(order_no: str, x: dict[str, Any], fields: dict[str, Any], job: dict
 ai_jobs.HANDLERS["order"] = handle_order_job
 ai_jobs.HANDLERS["change"] = handle_change_job
 ai_jobs.ON_ERROR["change"] = _waiting_job_failed
+ai_jobs.ON_ERROR["order"] = _order_job_failed

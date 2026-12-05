@@ -166,9 +166,9 @@ def test_message_without_user_id_is_not_a_driver_report(big_group):
     say("e-noid", "空車", user="")
     assert drivers.list_drivers() == []
     assert event_row("e-noid")["status"] != "auto"  # 沒有 userId 分不出是誰：交回看板原本的收件規則
-    # 電腦版 LINE 沒帶 userId 的派車訊息照舊走派車配對，就算裡面有「完成」兩個字
+    # 電腦版 LINE 沒帶 userId、有 @ 的訊息（就算裡面有「完成」兩個字）：分不出是不是派車人，進收件匣（P0-5），不算司機回報
     say("e-noid2", "@測試阿明 測試客戶甲 完成", user="")
-    assert [j["type"] for j in jobs()] == ["dispatch"]
+    assert jobs() == [] and event_row("e-noid2")["status"] == "pending"
     assert drivers.list_drivers() == []
 
 

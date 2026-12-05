@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from app import ai_jobs, bot_apply, clock, db, line_ingest, line_send
+from app import ai_draft, ai_jobs, bot_ai, bot_apply, clock, db, line_ingest, line_send
 from conftest import GROUP, USER, fake_ai, set_role, set_setting, text_event
 
 ORDER_MSG = "客戶：測試光電 A\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n貨量：4 件／9,495 KG"
@@ -161,6 +161,60 @@ def test_no_orders_read_still_finishes_job(bot_db, monkeypatch):
     assert orders() == []
     [job] = jobs()
     assert job["status"] == "done" and "沒有讀到訂單" in job["result_note"]
+
+
+def test_zero_orders_from_a_message_that_looks_like_an_order_goes_to_the_inbox(bot_db, monkeypatch):
+    """P0-4：AI 讀出 0 筆，原文卻寫了月/日和地點、貨量：不能只記「沒有讀到」就結案，進收件匣並通知提醒對象。"""
+    set_setting("提醒對象ID", "Uboss-1")
+    fake_ai(monkeypatch, [ai_result()])
+    ingest(text_event("e-zero", ORDER_MSG))
+    run_jobs()
+    assert orders() == []
+    row = event_row("e-zero")
+    assert row["status"] == "pending" and "AI 讀出 0 筆" in row["note"]
+    [job] = jobs()
+    assert job["status"] == "done" and "已放進收件匣" in job["result_note"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert push["target"] == "Uboss-1" and "客戶：測試光電 A" in push["text"]
+
+
+@pytest.mark.parametrize("text, strong", [
+    ("提貨：12/10 測試甲倉", True),
+    ("12/10 4 件", True),
+    ("12/10 再聯絡", False),  # 只有日期
+    ("提貨地點：測試甲倉 4 板", False),  # 沒有月/日
+])
+def test_strong_order_signal_needs_a_date_and_a_place_or_quantity(text, strong):
+    from datetime import date
+
+    assert bot_ai.strong_order_signal(text, date(2026, 12, 3)) is strong
+
+
+def test_order_job_that_keeps_failing_goes_to_the_inbox(bot_db, monkeypatch):
+    """P0-4：讀單失敗滿 3 次變 error，叫車訊息進收件匣並通知，不能停在「已排進 AI 讀單」。"""
+    set_setting("提醒對象ID", "Uboss-1")
+    fake_ai(monkeypatch, [ai_draft.AiBadOutput("壞輸出")] * 3)
+    ingest(text_event("e-fail", ORDER_MSG))
+    run_jobs()
+    [job] = jobs()
+    assert job["status"] == "error"
+    row = event_row("e-fail")
+    assert row["status"] == "pending" and "AI 讀單失敗" in row["note"]
+    [push] = [m for m in outbox() if m["kind"] == "push"]
+    assert "AI 讀單失敗" in push["text"] and "客戶：測試光電 A" in push["text"]
+
+
+def test_relative_date_is_read_against_the_day_the_message_was_sent(bot_db, monkeypatch):
+    """P0-3：晚上傳的叫車、AI 隔天早上才讀：「明天」是訊息隔天，不是讀的隔天。"""
+    calls = fake_ai(monkeypatch, [ai_result(ai_order(pickup_date="2026/12/04"))])
+    with clock.at("2026-12-03T22:00:00"):
+        ingest(text_event("e-late", "客戶：測試光電 A\n提貨：明天 09:00 測試甲倉\n交貨：測試乙倉"))
+    with clock.at("2026-12-04T08:00:00"):
+        run_jobs()
+    system, _user, _schema = calls[0]
+    assert "2026/12/03" in system  # 提示詞的「今天」是訊息日
+    [order] = orders()
+    assert order["ship_date"] == "2026-12-04"
 
 
 def test_missing_fields_push_to_poster(bot_db, monkeypatch):

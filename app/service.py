@@ -1269,6 +1269,66 @@ def confirm_cancel_ack(
         return _hydrate_order(conn, updated, include_audit=True)
 
 
+LINE_REASSIGN_CHOICES = ("reassign", "add_truck")
+
+
+def resolve_line_reassign(
+    trip_id: int, choice: str, actor: str = "內勤調度員", version: int | None = None
+) -> dict[str, Any]:
+    """內勤確認 LINE 的「另派司機」（`dispatch._record_driver` 新增一趟、標 reassigned_via_line、原司機那趟保留）。
+
+    * add_truck（是加車）：兩趟都留，只清掉這一趟的標記。
+    * reassign（是改派）：新司機寫回原司機那一趟（原司機記進 previous_driver，跟看板換車一樣顯示「前司機…已取消」），
+      多出來的這一趟刪掉，車次編號不會跳號。原司機那一趟 = 同一張單上這一趟以外、還沒跑完而且有司機的車次，
+      必須剛好一趟、也不能正在兩階段換車；不是就擋下來，請改用換車流程。
+    """
+    if choice not in LINE_REASSIGN_CHOICES:
+        raise db.AppError(f"不認識的選項：{choice}")
+    now_str = clock.now_iso()
+    with db.transaction() as conn:
+        trip, order = _load_trip_for_change(conn, trip_id, version, actor)
+        order_id = order["id"]
+        if not trip["reassigned_via_line"]:
+            raise db.ConflictError("這一趟沒有待確認的 LINE 另派。", code="NO_LINE_REASSIGN",
+                                   order_id=order_id, trip_id=trip_id)
+        order_changes: dict[str, Any] = {"version": int(order["version"]) + 1, "updated_at": now_str}
+        if choice == "add_truck":
+            db.update(conn, "trips", trip_id, {
+                "reassigned_via_line": 0, "version": int(trip["version"]) + 1, "updated_at": now_str})
+            detail = f"確認 LINE 另派是加車：車次 #{trip['seq']}「{trip['driver']}」和原本的車次都保留"
+            audit_trip = trip_id
+        else:
+            others = [
+                t for t in db.rows(conn, "SELECT * FROM trips WHERE order_id = ? AND id != ? ORDER BY seq, id",
+                                   (order_id, trip_id))
+                if t["driver"] and t["status"] in LIVE_TRIP_STATUSES
+            ]
+            if len(others) != 1 or others[0]["handoff_status"] != "none":
+                raise db.ConflictError(
+                    "看不出要換掉哪一趟（這張單另外還有 "
+                    f"{len(others)} 趟在跑，或正在兩階段換車），請用「發起兩階段換車」處理。",
+                    code="REASSIGN_TARGET_UNCLEAR", order_id=order_id, trip_id=trip_id)
+            old = others[0]
+            db.update(conn, "trips", old["id"], {
+                "driver": trip["driver"], "previous_driver": old["driver"], "status": trip["status"],
+                "assigned_by": trip["assigned_by"], "dispatch_message_id": trip["dispatch_message_id"],
+                "dispatched_at": trip["dispatched_at"], "acked_at": trip["acked_at"],
+                "executing_fleet": trip["executing_fleet"] or old["executing_fleet"],
+                "reassigned_via_line": 0, "version": int(old["version"]) + 1, "updated_at": now_str,
+            })
+            conn.execute("DELETE FROM trips WHERE id = ?", (trip_id,))
+            order_changes.update(_post_1630_fields(conn, now_str))
+            detail = (f"確認 LINE 另派是改派：車次 #{old['seq']} 由「{old['driver']}」改為「{trip['driver']}」，"
+                      f"多出來的車次 #{trip['seq']} 已刪除")
+            audit_trip = old["id"]
+        db.update(conn, "orders", order_id, order_changes)
+        _sync_order_status_from_trips(conn, order_id)
+        db.audit(conn, "line_reassign_resolved", actor, detail, order_id=order_id, trip_id=audit_trip)
+        updated = db.one(conn, "SELECT * FROM orders WHERE id = ?", (order_id,))
+        assert updated is not None
+        return _hydrate_order(conn, updated, include_audit=True)
+
+
 # ---------------------------------------------------------------- 16:30 快照與異動比對
 def capture_1630_snapshot(actor: str = "內勤調度員") -> dict[str, Any]:
     now_str = clock.now_iso()

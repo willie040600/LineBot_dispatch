@@ -124,14 +124,25 @@ def needs_check(missing: list[str] | None) -> bool:
 def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
     """AI 讀單 → 一則訊息有幾趟就建幾張單（共用同一個 source_message_id），全部在同一個交易裡。
 
-    「今天」是訊息送出那天（`ai_jobs.job_day`）：本機 AI 晚上沒開、隔天才讀，「明天」仍是訊息隔天，不是讀的隔天。"""
+    「今天」是訊息送出那天（`ai_jobs.job_day`）：本機 AI 晚上沒開、隔天才讀，「明天」仍是訊息隔天，不是讀的隔天。
+
+    這則訊息已經有單（讀單失敗進收件匣後，人已經轉單，又有人按了重試）就不讀、不建，工作直接結案（`_already_converted`）。"""
+    with db.reading() as conn:
+        converted = _already_converted(conn, job)
+    if converted:  # 不用等 AI
+        with db.transaction() as conn:
+            ai_jobs.finish_in(conn, job["id"], converted)
+        return []
     day = ai_jobs.job_day(job)
     result = bot_ai.read_orders(job["text"], job["group_role"], day)
     trips = result.get("orders") or []
     outgoing: list[Outgoing] = []
     with db.transaction() as conn:
-        if not ai_jobs.finish_in(conn, job["id"], "沒有讀到訂單" if not trips else "建單中"):
+        converted = _already_converted(conn, job)  # AI 讀的那幾秒裡，人可能剛好轉了單
+        if not ai_jobs.finish_in(conn, job["id"], converted or ("沒有讀到訂單" if not trips else "建單中")):
             return []  # 工作已被別條路徑結案，不重複建單
+        if converted:
+            return []
         if not trips and bot_ai.strong_order_signal(job["text"], day):
             # P0-4：AI 讀出 0 筆，原文卻有月/日＋地點或貨量：不能只記「沒有讀到」就結案，進收件匣請人看
             note = "AI 讀出 0 筆，但原文有日期和地點／貨量，已放進收件匣請人工轉單"
@@ -162,6 +173,16 @@ def handle_order_job(job: dict[str, Any]) -> list[Outgoing]:
     return outgoing
 
 
+def _already_converted(conn: sqlite3.Connection, job: dict[str, Any]) -> str:
+    """這則 LINE 訊息已經有單（人從收件匣轉單，或這則訊息建的單還在）→ 讀單工作的結果備註；沒有回空字串。"""
+    orders = orders_by_source(conn, job["message_id"])
+    event = db.one(conn, "SELECT status FROM line_events WHERE event_id = ?", (job["event_id"],))
+    if not orders and not (event and event["status"] == "converted"):
+        return ""
+    nos = "、".join(o["order_no"] for o in orders)
+    return "這則訊息已經轉成單" + (f"（{nos}）" if nos else "") + "，不重複建單"
+
+
 def park_event(conn: sqlite3.Connection, job: dict[str, Any], note: str, why: str) -> list[Outgoing]:
     """機器人處理不了的訊息放進收件匣：事件從 auto 改成 pending、備註寫明原因，並通知提醒對象（附原文前 60 字）。
 
@@ -176,7 +197,7 @@ def park_event(conn: sqlite3.Connection, job: dict[str, Any], note: str, why: st
 
 def _order_job_failed(conn: sqlite3.Connection, job: dict[str, Any]) -> list[Outgoing]:
     """`ai_jobs.ON_ERROR['order']`：讀單失敗滿 3 次變 error。叫車訊息不能停在「已排進 AI 讀單」讓人以為還在處理：
-    放進收件匣並通知提醒對象（`park_event`）。人到收件匣轉單後若又按重試，重試建出的單要人看一下（已知限制）。"""
+    放進收件匣並通知提醒對象（`park_event`）。人到收件匣轉單後又按重試，不會重複建單（`_already_converted`）。"""
     reason = f"AI 讀單失敗（{str(job['error'])[:80]}）"
     return park_event(conn, job, f"{reason}，已放進收件匣請人工轉單", reason)
 
@@ -259,6 +280,7 @@ def pick_cancel_targets(orders: list[dict[str, Any]], text: str, today: date) ->
     2. 派車配對的「確定」規則（`bot_ai.candidates` 的 sure：某張單獨有的三個字以上名稱）；
     3. 客戶名稱的片段（`bot_ai.order_tokens`，含前兩個字）只對到一張；
     再用寫明的月/日篩：有寫日期，就只留取貨或交貨日期是那天的（沒點名客戶時，從全部原單裡篩）。
+    篩完還有同一家客戶好幾張沒結案的（同客戶多趟、又沒用日期分開），分不出是哪一趟，也回 None。
     寫了「全部／整批／全數」就全部取消。
     """
     if sum(o["status"] not in service.CLOSED_STATUSES for o in orders) <= 1:
@@ -277,6 +299,9 @@ def pick_cancel_targets(orders: list[dict[str, Any]], text: str, today: date) ->
     days = {day.isoformat() for day, _, _ in bot_ai.explicit_dates(text, today, skip_slash_quantity=True)}
     if days:
         named = [o for o in (named or orders) if o["ship_date"] in days or o["delivery_date"] in days]
+    still_open = [_norm_customer(o["customer"]) for o in named if o["status"] not in service.CLOSED_STATUSES]
+    if len(set(still_open)) < len(still_open):
+        return None  # 同一家客戶還有好幾趟對得上：寧可請人看，也不要多取消
     return named or None
 
 

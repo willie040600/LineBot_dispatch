@@ -547,6 +547,17 @@
                 ${t.handoff_status === "released" && t.standby_driver ? `<div class="banner">${esc(t.standby_driver)} 保持待命，核對完成後才可派車。</div>` : ""}
               </div>
               ${
+                t.reassigned_via_line && !closed
+                  ? `<div class="banner" style="margin-top:8px;">
+                      LINE 另一則訊息又派了「${esc(t.driver)}」，原司機那一趟還在，請確認：
+                      <div class="trip-actions">
+                        <button class="btn btn-sm btn-amber" data-action="line-reassign" data-choice="reassign" data-trip-id="${t.id}">是改派（原司機那趟換成 ${esc(t.driver)}）</button>
+                        <button class="btn btn-sm btn-secondary" data-action="line-reassign" data-choice="add_truck" data-trip-id="${t.id}">是加車（兩趟都留）</button>
+                      </div>
+                    </div>`
+                  : ""
+              }
+              ${
                 locked
                   ? `<div class="card-handoff" style="margin-top:8px;">
                       🔒 兩階段換車鎖定中：等待原司機「${esc(t.driver)}」確認取消，新司機「${esc(t.standby_driver)}」保持待命禁止放行！<br/>
@@ -927,6 +938,14 @@
             o,
             () => sendJson(`${tripUrl}/handoff/release`, { version }),
             "此車次目前沒有換車鎖定"
+          );
+        }
+        if (act === "line-reassign") {
+          const choice = btn.dataset.choice;
+          return runOrderAction(
+            o,
+            () => sendJson(`${tripUrl}/line-reassign`, { version, choice }),
+            choice === "reassign" ? "已改派：原司機那一趟換成新司機，記得通知原司機" : "已確認是加車，兩趟都保留"
           );
         }
         if (act === "confirm-cancel-ack") {

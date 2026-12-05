@@ -91,6 +91,70 @@ def test_reassigned_tag_needs_a_reassigned_trip(client):
     assert service.REASSIGNED_TAG in tags_of(client, order["id"])
 
 
+# ---------------------------------------------------------------- LINE 另派司機：內勤確認改派或加車
+def reassigned_order() -> tuple[dict, list[dict]]:
+    order = make_order()
+    line_dispatch(order["id"], "測試阿明")
+    line_dispatch(order["id"], "測試小華")  # 另一則訊息：新增一趟、原司機保留
+    detail = service.get_order_by_id(order["id"])
+    return detail, detail["trips"]
+
+
+def test_confirming_a_reassign_puts_the_new_driver_on_the_original_trip(client):
+    order, (old, new) = reassigned_order()
+    assert (old["driver"], new["driver"], new["reassigned_via_line"]) == ("測試阿明", "測試小華", 1)
+
+    res = client.post(f"/api/trips/{new['id']}/line-reassign", json={"version": order["version"], "choice": "reassign"})
+
+    assert res.status_code == 200, res.text
+    body = res.json()
+    [trip] = body["trips"]  # 多出來的那一趟刪掉了
+    assert (trip["id"], trip["seq"], trip["driver"], trip["previous_driver"]) == (old["id"], 1, "測試小華", "測試阿明")
+    assert trip["dispatch_message_id"] == new["dispatch_message_id"] and trip["reassigned_via_line"] == 0
+    assert body["version"] == order["version"] + 1
+    assert service.REASSIGNED_TAG not in body["tags"]
+    assert any(a["action"] == "line_reassign_resolved" and "改派" in a["detail"] for a in body["audit_logs"])
+
+
+def test_confirming_an_added_truck_keeps_both_trips(client):
+    order, (old, new) = reassigned_order()
+
+    res = client.post(f"/api/trips/{new['id']}/line-reassign", json={"version": order["version"], "choice": "add_truck"})
+
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert [(t["driver"], t["reassigned_via_line"]) for t in body["trips"]] == [("測試阿明", 0), ("測試小華", 0)]
+    assert service.REASSIGNED_TAG not in body["tags"]
+
+
+def test_line_reassign_checks_the_version_and_the_flag(client):
+    order, (old, new) = reassigned_order()
+    stale = client.post(f"/api/trips/{new['id']}/line-reassign", json={"version": order["version"] - 1, "choice": "reassign"})
+    assert stale.status_code == 409
+    not_flagged = client.post(f"/api/trips/{old['id']}/line-reassign", json={"version": order["version"], "choice": "add_truck"})
+    assert not_flagged.status_code == 409 and not_flagged.json()["code"] == "NO_LINE_REASSIGN"
+    bad = client.post(f"/api/trips/{new['id']}/line-reassign", json={"version": order["version"], "choice": "delete"})
+    assert bad.status_code == 422
+
+
+def test_reassign_is_refused_when_it_is_unclear_which_trip_to_replace(client):
+    order = make_order()
+    with db.transaction() as conn:
+        dispatch.record_dispatch(conn, order["id"], "測試阿明", "大車", "m-1")
+        dispatch.record_dispatch(conn, order["id"], "測試大雄", "大車", "m-1")  # 同一則訊息：兩台車
+    line_dispatch(order["id"], "測試小華")  # 兩趟都在跑，不會被當成另派（新增一般車次）
+    detail = service.get_order_by_id(order["id"])
+    assert all(t["reassigned_via_line"] == 0 for t in detail["trips"])
+    with db.transaction() as conn:  # 硬造一趟被標記、卻有兩趟原車次的情況
+        conn.execute("UPDATE trips SET reassigned_via_line = 1 WHERE order_id = ? AND seq = 3", (order["id"],))
+    flagged = [t for t in service.get_order_by_id(order["id"])["trips"] if t["seq"] == 3][0]
+
+    res = client.post(f"/api/trips/{flagged['id']}/line-reassign", json={"version": detail["version"], "choice": "reassign"})
+
+    assert res.status_code == 409 and res.json()["code"] == "REASSIGN_TARGET_UNCLEAR"
+    assert len(service.get_order_by_id(order["id"])["trips"]) == 3  # 什麼都沒動
+
+
 # ---------------------------------------------------------------- 已取消
 def test_cancelled_label():
     assert line_format.STATUS_LABELS["cancelled"] == "已取消"

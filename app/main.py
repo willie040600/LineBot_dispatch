@@ -238,6 +238,12 @@ class HandoffConfirmPayload(BaseModel):
     actor: str = "內勤調度員"
 
 
+class LineReassignPayload(BaseModel):
+    version: int | None = None
+    choice: Literal["reassign", "add_truck"]
+    actor: str = "內勤調度員"
+
+
 class ParseTextPayload(BaseModel):
     text: str
     use_ai: bool = True
@@ -442,6 +448,12 @@ def api_handoff_initiate(trip_id: int, payload: HandoffInitiatePayload):
         actor=payload.actor,
         version=payload.version,
     )
+
+
+@app.post("/api/trips/{trip_id}/line-reassign")
+def api_resolve_line_reassign(trip_id: int, payload: LineReassignPayload):
+    """LINE 另派司機的確認：是改派（拿掉原司機那趟）或是加車（兩趟都留）。"""
+    return service.resolve_line_reassign(trip_id, payload.choice, actor=payload.actor, version=payload.version)
 
 
 @app.post("/api/trips/{trip_id}/handoff/release")

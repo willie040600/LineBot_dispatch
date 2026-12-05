@@ -1717,3 +1717,29 @@ def test_unquoted_change_message_is_truncated_to_60_chars_in_the_notice(bot_db):
     ingest(text_event("e-loose", text))
     [push] = [m for m in outbox() if m["kind"] == "push"]
     assert f"「{text[:60]}」" in push["text"]
+
+
+@pytest.mark.parametrize("text", ["【取消】測試光電 A 不用了", "【取消】測試光電 A 12/10 不用了"])
+def test_cancel_naming_a_customer_with_several_trips_cancels_nothing(bot_db, text):
+    """同一家客戶好幾趟、沒用日期分開（或同一天好幾趟）：分不出是哪一趟，一張都不動，進收件匣。"""
+    first, second = make_orders(2, customer="測試光電 A")
+    third = make_orders(1, customer="測試光電 B")[0]
+
+    with clock.at("2026-12-04T09:00:00"):
+        result = reply("e-cancel", text)
+
+    assert result["pending"] == 1
+    assert [get_order(o["id"])["status"] == "cancelled" for o in (first, second, third)] == [False, False, False]
+    assert "沒寫是哪一張" in event_row("e-cancel")["note"]
+
+
+def test_cancel_with_a_date_picks_one_trip_of_the_same_customer(bot_db):
+    first, second = make_orders(2, customer="測試光電 A")
+    with db.transaction() as conn:
+        conn.execute("UPDATE orders SET ship_date = '2026-12-11' WHERE id = ?", (second["id"],))
+
+    with clock.at("2026-12-04T09:00:00"):
+        reply("e-cancel", "【取消】測試光電 A 12/11 那趟不用了")
+
+    assert get_order(first["id"])["status"] != "cancelled"
+    assert get_order(second["id"])["status"] == "cancelled"

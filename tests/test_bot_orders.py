@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from app import ai_draft, ai_jobs, bot_ai, bot_apply, clock, db, line_ingest, line_send
+from app import ai_draft, ai_jobs, bot_ai, bot_apply, clock, db, line_ingest, line_send, service
 from conftest import GROUP, USER, fake_ai, set_role, set_setting, text_event
 
 ORDER_MSG = "客戶：測試光電 A\n提貨：12/10 09:00 測試甲倉\n交貨：測試乙倉\n貨量：4 件／9,495 KG"
@@ -202,6 +202,36 @@ def test_order_job_that_keeps_failing_goes_to_the_inbox(bot_db, monkeypatch):
     assert row["status"] == "pending" and "AI 讀單失敗" in row["note"]
     [push] = [m for m in outbox() if m["kind"] == "push"]
     assert "AI 讀單失敗" in push["text"] and "客戶：測試光電 A" in push["text"]
+
+
+def test_retry_after_the_message_was_converted_by_hand_does_not_create_a_second_order(bot_db, monkeypatch):
+    """讀單失敗進收件匣 → 人轉單 → 又有人在 AI 工作清單按重試：不能再建一張。"""
+    calls = fake_ai(monkeypatch, [ai_draft.AiBadOutput("壞輸出")] * 3)
+    ingest(text_event("e-fail", ORDER_MSG))
+    run_jobs()
+    [job] = jobs()
+    manual = service.create_order({"customer": "測試光電 A", "line_event_id": "e-fail"})
+    assert event_row("e-fail")["status"] == "converted"
+
+    ai_jobs.retry(job["id"])
+    run_jobs()
+
+    assert [o["id"] for o in orders()] == [manual["id"]]
+    [job] = jobs()
+    assert job["status"] == "done" and job["result_note"] == f"這則訊息已經轉成單（{manual['order_no']}），不重複建單"
+    assert len(calls) == 3  # 重試時沒有再問 AI
+
+
+def test_message_converted_while_the_ai_was_reading_is_not_built_twice(bot_db, monkeypatch):
+    def read_and_meanwhile_convert(text, role, today, **kwargs):
+        service.create_order({"customer": "測試光電 A", "line_event_id": "e-race"})
+        return ai_result(ai_order())
+
+    monkeypatch.setattr(bot_ai, "read_orders", read_and_meanwhile_convert)
+    ingest(text_event("e-race", ORDER_MSG))
+    run_jobs()
+    assert len(orders()) == 1
+    assert "不重複建單" in jobs()[0]["result_note"]
 
 
 def test_relative_date_is_read_against_the_day_the_message_was_sent(bot_db, monkeypatch):

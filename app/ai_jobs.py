@@ -42,7 +42,6 @@ from . import ai_draft, clock, db, line_send
 logger = logging.getLogger(__name__)
 
 JOB_TYPES = ("order", "dispatch", "change")
-JOB_STATUSES = ("pending", "running", "done", "error")
 MAX_ATTEMPTS = 3
 ERROR_MAX_LENGTH = 500
 IDLE_POLL_SECONDS = 2.0

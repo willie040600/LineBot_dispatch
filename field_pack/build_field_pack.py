@@ -10,7 +10,6 @@ from openpyxl.worksheet.datavalidation import DataValidation
 OUT_DIR = Path(__file__).resolve().parent
 
 _NAVY_FILL = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
-_SUB_FILL = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
 _EXAMPLE_FILL = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
 _WHITE_BOLD = Font(bold=True, color="FFFFFF", size=11)
 _TITLE_FONT = Font(bold=True, color="0F172A", size=13)

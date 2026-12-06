@@ -68,7 +68,7 @@ flowchart LR
 | **中繼站** `relay/` | Cloudflare Workers + D1（免費方案） | 收 LINE webhook、驗簽章、事件寫進 D1 成功才回 200（寫入失敗回 500，LINE 會重送）。看板來拉（`GET /inbox/pull`），處理完才確認刪除（`POST /inbox/ack`）；沒有自動過期，電腦關機幾天也不會漏訊息。不跑 AI、不回覆 LINE。 |
 | **看板** `app/`、`static/` | 辦公室 Windows 電腦（單一程序，`--workers 1`） | 網頁看板、資料庫、護欄，另外有三條背景執行緒：拉取中繼站（`line_relay`）、AI 工作佇列（`ai_jobs`）、排程（`scheduler`）。訊息分類全是固定規則，不跑 AI；需要 AI 的才排進佇列。 |
 | **Bonsai** | 同一台電腦，`llama-server` 只聽 `127.0.0.1:8088` | 讀叫車訊息、派車配對、手動建單的 AI 草稿。一次只處理一件（`--parallel 1`）。沒開的時候工作排隊，不丟。 |
-| **啟動器** `launcher.py` | 同一台電腦 | 顧著 Bonsai 和看板兩個程序，當掉 10 秒後重開，寫 `logs/launcher.log`。 |
+| **啟動器** `launcher.py` | 同一台電腦 | 顧著 Bonsai 和看板兩個程序，當掉 10 秒後重開（1 分鐘內連續當掉 5 次，改等 10 分鐘再開），寫 `logs/launcher.log`。 |
 
 為什麼看板必須單一程序：多個程序會重複拉同一批 LINE 事件、重複排 AI 工作。為什麼 AI 不放雲端：客戶要求訂單內容不外流。
 
@@ -91,7 +91,8 @@ flowchart LR
 | `docs/bonsai.md` | Bonsai 的檔案來源、SHA-256、啟動參數、實測數字 |
 | `docs/試跑紀錄.md` | 測試群組試跑紀錄與試跑中修掉的問題 |
 | `docs/上正式環境.md` | 搬到台崧正式環境的清單 |
-| `docs/superpowers/` | 合併設計（`specs/`）與實作計畫（`plans/`） |
+| `docs/superpowers/specs/` | 合併設計（設計理由與取捨） |
+| `recordings/` | 操作教學影片（左 LINE、右看板並排）與字幕：`看板日常操作_…`（叫車 → 核對 → 派車 → 異動 → 取消）、`私訊機器人查未派_…` |
 | `field_pack/` | 12 月現場試記包（兩張試記 Excel 與統計腳本），是合併前看板的東西，跟機器人無關 |
 | `SPEC.md` | 合併前的看板規格書（5 筆示範情境等），合併後的規格看 `docs/superpowers/specs/` |
 | `local_settings.env.example` | 這台電腦自己的設定範本 |
@@ -283,7 +284,7 @@ npx.cmd wrangler tail
 
 說明：
 
-- pytest 目前約 810 個測試，在這台電腦約 2 分多鐘。測試不會讀到這台電腦真正的 `local_settings.env`（`tests/conftest.py` 把 `TAISONG_LOCAL_SETTINGS` 指到不存在的檔案），資料庫都是暫存的。
+- pytest 目前約 870 個測試，在這台電腦約 3 分半鐘。測試不會讀到這台電腦真正的 `local_settings.env`（`tests/conftest.py` 把 `TAISONG_LOCAL_SETTINGS` 指到不存在的檔案），資料庫都是暫存的。
 - **已知會因環境而失敗的測試**：Bonsai 正在 8088 跑的時候，`tests/test_v15.py::test_v15_local_ai_toggle_endpoints_handle_missing_assets_cleanly` 會失敗。原因是 `start_local_bonsai` 偵測到 AI 已經在線，直接回「已在線」，測試預期的是「未安裝模型檔」的錯誤。這不是程式錯誤；要看全部通過，先關掉 Bonsai，或讓測試連不到它（已實測：用下面的指令單跑那一個測試會通過）：
   ```powershell
   $env:BONSAI_API_URL='http://127.0.0.1:9'; .venv\Scripts\python -m pytest -q -p no:cacheprovider tests/test_v15.py::test_v15_local_ai_toggle_endpoints_handle_missing_assets_cleanly
@@ -480,4 +481,4 @@ npx.cmd wrangler tail
 | Cloudflare Worker／D1 | `taisong-line-relay`／`taisong-line-inbox` |
 | 試跑用的 4 個測試群組 | 測試-專車、測試-大車、測試-小車、測試-華碩（角色依序是 專車、大車、小車、華碩） |
 
-試跑的過程與結論看 [`docs/試跑紀錄.md`](docs/試跑紀錄.md)：舊機器人原本只在這 4 個測試群組跑過，沒有正式群組要保護，所以**沒有做新舊並行**，直接替換；舊系統（舊中繼站、Apps Script）只剩要拆掉，見 `docs/上正式環境.md`。
+試跑的過程與結論看 [`docs/試跑紀錄.md`](docs/試跑紀錄.md)：舊機器人原本只在這 4 個測試群組跑過，沒有正式群組要保護，所以**沒有做新舊並行**，直接替換。舊系統已在 2026-12-06 拆除：Apps Script 觸發程序已刪、專案與試算表移到雲端硬碟垃圾桶，舊中繼站 `line-dispatch-relay` 和重試佇列 `line-events-retry` 已刪，經過見 `docs/上正式環境.md`。
